@@ -33,6 +33,7 @@ import type {
   UserProfileUpdateAck,
 } from '../shared/server-types'
 import type { SfuAckFields } from '../shared/sfu'
+import type { HotkeyAction, HotkeyConfig, HotkeyConflict, HotkeyItem } from '../shared/hotkey'
 
 function subscribe<T>(channel: string, listener: (payload: T) => void): () => void {
   const wrapped = (_e: unknown, payload: T): void => listener(payload)
@@ -77,6 +78,8 @@ const safeInvoke = (channel: string, ...args: unknown[]): Promise<any> =>
 const api = {
   // 应用 / 窗口
   getAppInfo: (): Promise<{ version: string; name: string }> => safeInvoke(IpcChannels.appInfo),
+  /** 主动检查更新（手动触发；检查结果经 onUpdateState 事件回报） */
+  checkUpdate: (): Promise<{ ok: boolean }> => safeInvoke(IpcChannels.appCheckUpdate),
   // 主进程日志转发到渲染层控制台：主进程 console 广播 '__main_console'，渲染层 console.log 显示
   onMainConsole: (cb: (line: string) => void): (() => void) => subscribe('__main_console', cb),
   // 品牌配置：软件名/图标（随安装包打包，运行时只读）
@@ -102,6 +105,12 @@ const api = {
     safeInvoke(IpcChannels.remoteGetParams),
   openScreenshotWindow: (payload: { dataUrl: string; width: number; height: number }): Promise<void> =>
     safeInvoke(IpcChannels.openScreenshotWindow, payload),
+  /** 截图会话开始：主进程最小化主窗口；截图窗关闭兜底恢复 */
+  screenshotSessionBegin: (): Promise<{ ok: boolean }> =>
+    safeInvoke(IpcChannels.screenshotSessionBegin),
+  /** 截图会话中途放弃：手动恢复主窗口 */
+  screenshotSessionRestore: (): Promise<{ ok: boolean }> =>
+    safeInvoke(IpcChannels.screenshotSessionRestore),
   screenshotGetPending: (): Promise<{ dataUrl: string; width: number; height: number } | null> =>
     safeInvoke(IpcChannels.screenshotGetPending),
   screenshotSave: (dataUrl: string): Promise<{ ok: boolean; path?: string; error?: string }> =>
@@ -122,6 +131,9 @@ const api = {
     safeInvoke(IpcChannels.screenshotToolbarPos, pos),
   /** 截图窗口 → 工具栏窗口：已进入编辑，工具栏切换为完整工具/颜色/保存 */
   screenshotToolbarEdit: (): void => ipcRenderer.send(IpcChannels.screenshotToolbarEdit),
+  /** 工具栏按内容自适应宽度（DIP），主进程水平居中 */
+  screenshotToolbarResize: (width: number): Promise<void> =>
+    safeInvoke(IpcChannels.screenshotToolbarResize, { width }),
   /** 工具栏窗口订阅“进入编辑”通知（返回退订函数） */
   onScreenshotToolbarEdit: (l: () => void): (() => void) => subscribe(IpcEvents.screenshotToolbarEdit, l),
   // 最小化/后台提醒：Windows 通知 + 窗口状态/唤起
@@ -137,6 +149,15 @@ const api = {
   setAutoLaunch: (openAtLogin: boolean): Promise<{ ok: boolean; openAtLogin: boolean; method?: string; error?: string }> =>
     safeInvoke(IpcChannels.setAutoLaunch, openAtLogin),
   isElevated: (): Promise<boolean> => safeInvoke(IpcChannels.isElevated),
+
+  // 全局快捷键：读取/保存配置（主进程做内部撞键 + 系统占用检测）
+  hotkeyGet: (): Promise<{ ok: boolean; config: HotkeyConfig; conflicts: HotkeyConflict[] }> =>
+    safeInvoke(IpcChannels.hotkeyGet),
+  hotkeySet: (patch: Partial<Record<HotkeyAction, Partial<HotkeyItem>>>): Promise<{ ok: boolean; config: HotkeyConfig; conflicts: HotkeyConflict[] }> =>
+    safeInvoke(IpcChannels.hotkeySet, patch),
+  /** 主进程转发快捷键触发动作（截图发送等） */
+  onHotkeyAction: (l: (action: HotkeyAction) => void): (() => void) =>
+    subscribe<{ action: HotkeyAction }>(IpcEvents.hotkeyAction, (p) => l(p.action)),
 
   // 连接 / 状态 / 设置
   serverConnect: (serverUrl: string, token?: string): Promise<void> =>
@@ -500,6 +521,17 @@ const api = {
     safeInvoke(IpcChannels.remoteInputStop),
   remoteInputEvent: (evt: Record<string, unknown>): Promise<{ ok: boolean }> =>
     safeInvoke(IpcChannels.remoteInputEvent, evt),
+  remoteInputListDisplays: (): Promise<{
+    ok: boolean
+    displays: Array<{ id: string; label: string; x: number; y: number; w: number; h: number; scaleFactor: number; primary: boolean }>
+  }> =>
+    safeInvoke(IpcChannels.remoteInputListDisplays),
+  remoteInputSwitchDisplay: (id: string): Promise<{
+    ok: boolean
+    display?: { id: string; label: string; x: number; y: number; w: number; h: number; scaleFactor: number; primary: boolean }
+    reason?: string
+  }> =>
+    safeInvoke(IpcChannels.remoteInputSwitchDisplay, id),
   // 远程设备控制（被控端）
   devGetInfo: (): Promise<{ deviceId: string; hostname: string; os: string; ip: string }> =>
     safeInvoke(IpcChannels.devGetInfo),
@@ -588,7 +620,8 @@ const api = {
   /** 自动更新状态：{ state, version?, message? } */
   onUpdateState: (l: (d: { state: string; version?: string; message?: string }) => void) =>
     subscribe<{ state: string; version?: string; message?: string }>(IpcEvents.updateState, l),
-  onScreenshotSaved: (l: (path: string) => void) => subscribe<string>(IpcEvents.screenshotSaved, l),
+  onScreenshotSaved: (l: (d: { path: string; dataUrl?: string }) => void) =>
+    subscribe<{ path: string; dataUrl?: string }>(IpcEvents.screenshotSaved, l),
   // 消息右键「复制」：文本/表情 → writeClipboardText；图片 → writeClipboardImage(本地绝对路径)
   writeClipboardText: (text: string): Promise<{ ok: boolean; error?: string }> =>
     safeInvoke(IpcChannels.appClipboardWriteText, text),

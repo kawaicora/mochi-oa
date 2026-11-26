@@ -360,6 +360,12 @@ export const IpcChannels = {
   screenshotToolbarPos: 'shot:toolbarPos',
   /** 截图窗口 → 主进程 → 工具栏窗口：已进入编辑（框选完成），工具栏切换到完整工具/颜色/保存 */
   screenshotToolbarEdit: 'shot:toolbarEdit',
+  /** 工具栏按内容自适应宽度：{ width }（DIP），主进程水平居中、保持顶部 */
+  screenshotToolbarResize: 'shot:toolbarResize',
+  /** 截图会话开始：主进程最小化主窗口（避免被采进截图）；截图窗关闭时兜底恢复 */
+  screenshotSessionBegin: 'shot:sessionBegin',
+  /** 截图会话中途放弃（采集失败等未开窗）：手动恢复主窗口 */
+  screenshotSessionRestore: 'shot:sessionRestore',
   /** 最小化/后台时弹 Windows 通知（点击唤起窗口） */
   notify: 'win:notify',
   /** 查询当前窗口聚焦/可见/最小化状态 */
@@ -369,6 +375,8 @@ export const IpcChannels = {
   /** 保存通话/会议录制（base64）到 {downloadDir}/通话录制/，返回 {ok,path,error} */
   appSaveRecording: 'app:saveRecording',
   appInfo: 'app:info',
+  /** 主动检查更新（手动触发，结果经 updateState 事件回报） */
+  appCheckUpdate: 'app:checkUpdate',
   /** 读取品牌配置（软件名/图标，随安装包打包） */
   brandingGet: 'app:brandingGet',
   /** 在系统文件管理器中打开本地文件所在路径 */
@@ -391,7 +399,12 @@ export const IpcChannels = {
   // 远程控制输入注入（被控端 main）：start 设键鼠模式，event 分发控制指令，stop 复位+结束
   remoteInputStart: 'remote:input:start',
   remoteInputStop: 'remote:input:stop',
-  remoteInputEvent: 'remote:input:event'
+  remoteInputEvent: 'remote:input:event',
+  remoteInputListDisplays: 'remote:input:listDisplays',
+  remoteInputSwitchDisplay: 'remote:input:switchDisplay',
+  // 全局快捷键：读取/保存配置（含冲突检测）
+  hotkeyGet: 'hotkey:get',
+  hotkeySet: 'hotkey:set'
 } as const
 
 /** 通知管理器：目标窗口 + 参数（点击通知按此打开窗口） */
@@ -524,7 +537,9 @@ export const IpcEvents = {
   devEnumerate: 'dev:event:enumerate',
   devStart: 'dev:event:start',
   devStop: 'dev:event:stop',
-  devExecResult: 'dev:event:execResult'
+  devExecResult: 'dev:event:execResult',
+  /** 全局快捷键触发：{ action: HotkeyAction } */
+  hotkeyAction: 'hotkey:event:action'
 } as const
 
 /** 独立截屏工具栏窗口固定尺寸（DIP）——高度贴近内容(按钮~23px+上下padding)，消除上下空余 */
