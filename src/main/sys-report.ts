@@ -23,6 +23,7 @@ import { app } from 'electron'
 import * as os from 'node:os'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { getMachineId, currentMachineId } from './machine-id'
 
 // systeminformation 是 CommonJS 包，方法挂在 module.exports 上；ESM 的 import * as / default 在打包后
 // 都可能取不到方法（此前 import * as 与 import default 均导致 si.motherboard is not a function）。
@@ -34,6 +35,102 @@ export interface SysReportPayload {
   info: Record<string, unknown>
   perf: Record<string, unknown>
 }
+
+// ─── 结构化硬件明细（资产管理口径，跨平台取自 systeminformation）─────────────
+export interface HwCpu {
+  manufacturer: string
+  brand: string
+  family: string
+  model: string
+  speedGHz: number
+  cores: number
+  physicalCores: number
+  sockets: number
+  virtualization: boolean
+}
+export interface HwMemory {
+  manufacturer: string
+  partNum: string
+  sizeGB: number
+  clockSpeedMHz: number | null
+  type: string
+  bank: string
+  formFactor: string
+  ecc: boolean | null
+}
+export interface HwGpu {
+  vendor: string
+  model: string
+  vramGB: number | null
+  driver: string
+  cores: number | null
+  bus: string
+}
+export interface HwDisplay {
+  vendor: string
+  model: string
+  serial: string
+  main: boolean
+  builtin: boolean
+  connection: string
+  resX: number | null
+  resY: number | null
+  refreshHz: number | null
+  sizeXInch: number | null
+  sizeYInch: number | null
+}
+export interface HwAudio {
+  name: string
+  manufacturer: string
+  default: boolean
+  input: boolean
+  output: boolean
+  type: string
+  status: string
+  driver: string
+}
+export interface HwNet {
+  iface: string
+  ifaceName: string
+  mac: string
+  ip4: string
+  ip6: string
+  operstate: string
+  type: string
+  wireless: boolean
+  speedMbps: number | null
+  virtual: boolean
+  internal: boolean
+  dhcp: boolean
+  default: boolean
+}
+export interface HwDisk {
+  name: string
+  vendor: string
+  sizeGB: number
+  type: string
+  interfaceType: string
+}
+export interface HardwareSnapshot {
+  cpu: HwCpu[]
+  memory: HwMemory[]
+  gpus: HwGpu[]
+  displays: HwDisplay[]
+  audio: HwAudio[]
+  networks: HwNet[]
+  disks: HwDisk[]
+  board: { manufacturer: string; model: string; version: string; serial: string }
+  bios: { vendor: string; version: string; revision: string; releaseDate: string }
+}
+
+const emptyHardware = (): HardwareSnapshot => ({
+  cpu: [], memory: [], gpus: [], displays: [], audio: [], networks: [], disks: [],
+  board: { manufacturer: '', model: '', version: '', serial: '' },
+  bios: { vendor: '', version: '', revision: '', releaseDate: '' },
+})
+
+const str = (v: unknown): string => (v == null ? '' : String(v).trim())
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
 let timer: NodeJS.Timeout | null = null
 let stopped = false
@@ -119,6 +216,143 @@ function networkIps(): Array<{ name: string; address: string; internal: boolean 
   return out
 }
 
+// 从 systeminformation 原始静态快照整理资产管理口径的结构化硬件明细。
+// 每段独立容错：某一项采集失败只返回空段，不阻断其余硬件信息上报。
+function buildHardware(raw: any): HardwareSnapshot {
+  const hw = emptyHardware()
+  if (!raw || typeof raw !== 'object') return hw
+
+  // CPU（systeminformation 对多 socket 通常合并为单对象，processors 为物理颗数）
+  try {
+    const c = raw.cpu
+    if (c && (c.brand || c.model || c.manufacturer)) {
+      hw.cpu.push({
+        manufacturer: str(c.manufacturer),
+        brand: str(c.brand),
+        family: str(c.family),
+        model: str(c.model),
+        speedGHz: num(c.speed) ?? 0,
+        cores: num(c.cores) ?? 0,
+        physicalCores: num(c.physicalCores) ?? 0,
+        sockets: num(c.processors) ?? 1,
+        virtualization: !!c.virtualization,
+      })
+    }
+  } catch { /* ignore */ }
+
+  // 内存条：品牌 / 料号 / 容量 / 频率 / 类型 / 插槽
+  try {
+    const mem = Array.isArray(raw.memLayout) ? raw.memLayout : []
+    hw.memory = mem.map((m: any) => ({
+      manufacturer: str(m.manufacturer),
+      partNum: str(m.partNum),
+      sizeGB: m.size ? Math.round(m.size / 1e9) : 0,
+      clockSpeedMHz: num(m.clockSpeed),
+      type: str(m.type),
+      bank: str(m.bank),
+      formFactor: str(m.formFactor),
+      ecc: typeof m.ecc === 'boolean' ? m.ecc : null,
+    }))
+  } catch { /* ignore */ }
+
+  // 显卡
+  try {
+    const ctrls = raw.graphics?.controllers
+    if (Array.isArray(ctrls)) {
+      hw.gpus = ctrls.map((c: any) => ({
+        vendor: str(c.vendor),
+        model: str(c.model),
+        // systeminformation vram 单位为 MB，转 GB
+        vramGB: c.vram ? Math.round((c.vram / 1024) * 10) / 10 : null,
+        driver: str(c.driverVersion),
+        cores: num(c.cores),
+        bus: str(c.bus || c.pciBus),
+      }))
+    }
+  } catch { /* ignore */ }
+
+  // 显示器
+  try {
+    const disp = raw.graphics?.displays
+    if (Array.isArray(disp)) {
+      hw.displays = disp.map((d: any) => ({
+        vendor: str(d.vendor),
+        model: str(d.model),
+        serial: str(d.serial),
+        main: !!d.main,
+        builtin: !!d.builtin,
+        connection: str(d.connection),
+        resX: num(d.currentResX ?? d.resolutionX),
+        resY: num(d.currentResY ?? d.resolutionY),
+        refreshHz: num(d.currentRefreshRate),
+        sizeXInch: num(d.sizeX),
+        sizeYInch: num(d.sizeY),
+      }))
+    }
+  } catch { /* ignore */ }
+
+  // 音频输入 / 输出设备
+  try {
+    const au = Array.isArray(raw.audio) ? raw.audio : []
+    hw.audio = au.map((a: any) => ({
+      name: str(a.name),
+      manufacturer: str(a.manufacturer),
+      default: !!a.default,
+      input: !!a.in,
+      output: !!a.out,
+      type: str(a.type),
+      status: str(a.status),
+      driver: str(a.driver),
+    }))
+  } catch { /* ignore */ }
+
+  // 网卡（含 WiFi / 虚拟网卡）
+  try {
+    const nets = Array.isArray(raw.net) ? raw.net : (Array.isArray(raw.networkInterfaces) ? raw.networkInterfaces : [])
+    hw.networks = nets.map((n: any) => {
+      const type = str(n.type)
+      const wireless = /wireless|wi-?fi|wlan/i.test(type) || /wi-?fi|wlan/i.test(str(n.ifaceName))
+      return {
+        iface: str(n.iface),
+        ifaceName: str(n.ifaceName),
+        mac: str(n.mac),
+        ip4: str(n.ip4),
+        ip6: str(n.ip6),
+        operstate: str(n.operstate),
+        type,
+        wireless,
+        speedMbps: num(n.speed),
+        virtual: !!n.virtual,
+        internal: !!n.internal,
+        dhcp: !!n.dhcp,
+        default: !!n.default,
+      }
+    })
+  } catch { /* ignore */ }
+
+  // 物理磁盘：名称 / 厂商 / 容量 / 类型 / 接口
+  try {
+    const layout = Array.isArray(raw.diskLayout) ? raw.diskLayout : []
+    hw.disks = layout.map((d: any) => ({
+      name: str(d.name || d.device),
+      vendor: str(d.vendor),
+      sizeGB: d.size ? Math.round(d.size / 1e9) : 0,
+      type: str(d.type),
+      interfaceType: str(d.interfaceType),
+    }))
+  } catch { /* ignore */ }
+
+  // 主板 / BIOS
+  try {
+    const bb = raw.baseboard
+    if (bb) hw.board = { manufacturer: str(bb.manufacturer), model: str(bb.model), version: str(bb.version), serial: str(bb.serial) }
+    const bios = raw.bios
+    if (bios) hw.bios = { vendor: str(bios.vendor), version: str(bios.version), revision: str(bios.revision), releaseDate: str(bios.releaseDate) }
+  } catch { /* ignore */ }
+
+  return hw
+}
+
 function getStaticData(callback?: (data: any) => void): Promise<any> {
   return new Promise((resolve) => {
     process.nextTick(() => {
@@ -181,7 +415,8 @@ let staticInfo: {
   fs: Array<{ mount: string; used: number; size: number; use: number }>
   processes: Array<Record<string, unknown>>
   gpus: Array<{ name: string; load: number }>
-} = { board: '未知', memDetail: [], gpuInfo: [], disk: '', fs: [], processes: [], gpus: [] }
+  hardware: HardwareSnapshot
+} = { board: '未知', memDetail: [], gpuInfo: [], disk: '', fs: [], processes: [], gpus: [], hardware: emptyHardware() }
 let lastStatic = 0
 let gpuLoadTimer: NodeJS.Timeout | null = null
 
@@ -208,9 +443,10 @@ async function refreshStatic(): Promise<void> {
       memLayout = data.memLayout;
       graphics = data.graphics;
       disks = data.diskLayout;
-      nets = data.networkInterfaces;
+      nets = data.net ?? data.networkInterfaces;
       fsSizes = data.fsSize;
       procs = data.processes;
+      staticInfo.hardware = buildHardware(data)
       staticInfo.board = mb ? ([mb.manufacturer, mb.model].filter(Boolean).join(' ').trim() || '未知') : staticInfo.board
       if (memLayout) {
         staticInfo.memDetail = memLayout.map((m) => ({
@@ -276,6 +512,7 @@ export function startSysReport(emit: (payload: SysReportPayload, onAck?: (status
   stopped = false
   lastCpu = os.cpus()
   lastStatic = Date.now()
+  void getMachineId()
   const baseInfoUpdateCDTime = 30 * 1_000
   const tickUpdateCDTime = 1 * 1_000
   
@@ -305,7 +542,9 @@ export function startSysReport(emit: (payload: SysReportPayload, onAck?: (status
         gpuInfo: staticInfo.gpuInfo,
         disk: staticInfo.disk,
         fs: staticInfo.fs,
-        processes: staticInfo.processes
+        processes: staticInfo.processes,
+        hardware: staticInfo.hardware,
+        machine: currentMachineId() ?? undefined
       }
       const perf: Record<string, unknown> = {
         cpu: cpuUsage(),

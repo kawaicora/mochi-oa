@@ -559,6 +559,7 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverAdminVerify, () => serverClient.adminVerify())
   ipcMain.handle(IpcChannels.serverAdminListRooms, () => serverClient.adminListRooms())
   ipcMain.handle(IpcChannels.serverAdminListDevices, () => serverClient.adminListDevices())
+  ipcMain.handle(IpcChannels.serverAdminListDeviceAssets, () => serverClient.adminListDeviceAssets())
   ipcMain.handle(IpcChannels.serverAdminListUsers, () => serverClient.adminListUsers())
   ipcMain.handle(IpcChannels.serverAdminSysInfo, () => serverClient.adminSysInfo())
   ipcMain.handle(IpcChannels.serverAdminSysPerf, () => serverClient.adminSysPerf())

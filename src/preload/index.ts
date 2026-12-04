@@ -313,6 +313,7 @@ const api = {
   serverAdminVerify: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminVerify),
   serverAdminListRooms: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminListRooms),
   serverAdminListDevices: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminListDevices),
+  serverAdminListDeviceAssets: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminListDeviceAssets),
   serverAdminListUsers: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminListUsers),
   serverAdminSysInfo: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminSysInfo),
   serverAdminSysPerf: (): Promise<Ack> => safeInvoke(IpcChannels.serverAdminSysPerf),
