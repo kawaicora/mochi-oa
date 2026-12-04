@@ -244,8 +244,36 @@ export const useAppStore = defineStore('app', () => {
     return { ok: ack.ok, error: ack.error }
   }
 
+  /** 设置/清除我在该群的个人昵称 */
+  async function setGroupNick(nick: string): Promise<{ ok: boolean; error?: string }> {
+    const ack = await window.pantry.serverGroupSetNick(groupSettingsId.value, nick)
+    if (ack.ok) await loadGroupSettings()
+    return { ok: ack.ok, error: ack.error }
+  }
+
+  /** 群主/管理员修改群名 */
+  async function renameGroup(name: string): Promise<{ ok: boolean; error?: string }> {
+    const ack = await window.pantry.serverGroupRename(groupSettingsId.value, name)
+    if (ack.ok) {
+      await loadGroupSettings()
+      void refreshConversations()
+      void refreshGroups()
+    }
+    return { ok: ack.ok, error: ack.error }
+  }
+
   window.pantry.onGroupMembersUpdated(({ groupId }) => {
     if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
+  })
+
+  window.pantry.onGroupNickUpdated(({ groupId }) => {
+    if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
+  })
+
+  window.pantry.onGroupRenamed(({ groupId }) => {
+    if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
+    void refreshConversations()
+    void refreshGroups()
   })
 
   window.pantry.onGroupInvite((ev) => {
@@ -1599,6 +1627,8 @@ export const useAppStore = defineStore('app', () => {
     addGroupMember,
     inviteGroupMember,
     kickGroupMemberUi,
+    setGroupNick,
+    renameGroup,
     transferGroupOwner,
     dissolveGroup,
     transferCompanyOwner,

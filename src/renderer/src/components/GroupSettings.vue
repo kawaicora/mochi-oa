@@ -24,6 +24,9 @@ const roleTag = (r?: string): string => (r === 'owner' ? '群主' : r === 'admin
 const isMuted = (m: ServerGroupMember): boolean => !!m.mutedUntil && new Date(m.mutedUntil).getTime() > Date.now()
 const isSelf = (m: ServerGroupMember): boolean => m.userId === myId.value
 
+/** 当前用户在群内的昵称（群昵称优先，回落全局昵称） */
+const myGroupNick = computed(() => app.groupSettingsMembers.find((m) => m.userId === myId.value)?.nick || '')
+
 /** 公司成员候选（排除已在群中） */
 const candidates = computed(() => {
   const inGroup = new Set(app.groupSettingsMembers.map((m) => m.userId))
@@ -112,6 +115,20 @@ async function doLeave(): Promise<void> {
   const r = await app.leaveGroup(app.groupSettingsId)
   if (r.ok) { app.closeGroupSettings(); void app.refreshConversations(); flash('已退出群'); } else flash(r.error || '退出失败')
 }
+async function doSetNick(): Promise<void> {
+  const input = window.prompt('设置我在群里的昵称（留空可清除自定义昵称）', myGroupNick.value)
+  if (input === null) return
+  const r = await app.setGroupNick(input.trim())
+  if (r.ok) flash('群昵称已更新'); else flash(r.error || '操作失败')
+}
+async function doRenameGroup(): Promise<void> {
+  const input = window.prompt('修改群名称', app.groupSettingsName)
+  if (input === null) return
+  const name = input.trim()
+  if (!name) { flash('群名不能为空'); return }
+  const r = await app.renameGroup(name)
+  if (r.ok) flash('群名称已更新'); else flash(r.error || '操作失败')
+}
 /** 私信 */
 function dm(m: ServerGroupMember): void {
   app.openDm(m.userId, m.nick || m.username || '')
@@ -153,6 +170,8 @@ function opsOf(m: ServerGroupMember): string[] {
       <div class="gs-actions">
         <button v-if="app.canManageGroup" class="gs-btn" @click="pickMode = 'add'"><i class="fas fa-user-plus"></i> 加人</button>
         <button class="gs-btn" @click="pickMode = 'invite'"><i class="fas fa-envelope"></i> 邀请</button>
+        <button v-if="app.canManageGroup" class="gs-btn" @click="doRenameGroup"><i class="fas fa-pen"></i> 改群名</button>
+        <button class="gs-btn" @click="doSetNick"><i class="fas fa-pen"></i> 我的群昵称<span class="gs-nick-preview">{{ myGroupNick }}</span></button>
         <button v-if="app.isGroupOwner" class="gs-btn danger-btn" @click="pickMode = 'transfer'"><i class="fas fa-share"></i> 转让群主</button>
         <button v-if="app.isGroupOwner" class="gs-btn danger-btn" @click="doDissolve"><i class="fas fa-trash-alt"></i> 解散群</button>
         <button v-if="!app.isGroupOwner" class="gs-btn" @click="doLeave"><i class="fas fa-sign-out-alt"></i> 退出群</button>
@@ -235,6 +254,7 @@ function opsOf(m: ServerGroupMember): string[] {
 .gs-btn:hover { border-color: #1677ff; color: #1677ff; }
 .gs-btn.danger-btn:hover { border-color: #ff4d4f; color: #ff4d4f; }
 .gs-tip { font-size: 11px; color: #aaa; margin-left: auto; }
+.gs-nick-preview { font-weight: 400; color: #1677ff; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
 .gs-list { flex: 1; overflow-y: auto; padding: 6px 8px; }
 .gs-member { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; }
 .gs-member:hover { background: #f6f8fa; }
