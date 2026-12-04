@@ -264,6 +264,16 @@ export const useAppStore = defineStore('app', () => {
   async function renameGroup(name: string): Promise<{ ok: boolean; error?: string }> {
     const ack = await window.pantry.serverGroupRename(groupSettingsId.value, name)
     if (ack.ok) {
+      const gid = groupSettingsId.value
+      for (const c of conversations.value) {
+        if (c.type === 'group' && c.groupId === gid) c.name = name
+      }
+      for (const g of groups.value) {
+        if (g.id === gid) g.name = name
+      }
+      if (selected.value?.kind === 'group' && selected.value.groupId === gid) {
+        selected.value.name = name
+      }
       await Promise.all([refreshConversations(), refreshGroups()])
       void loadGroupSettings()
       syncGroupSettingsName()
@@ -279,7 +289,18 @@ export const useAppStore = defineStore('app', () => {
     if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
   })
 
-  window.pantry.onGroupRenamed(({ groupId }) => {
+  window.pantry.onGroupRenamed(({ groupId, name }) => {
+    if (!groupId || !name) return
+    // 本地即时补丁：会话标签列表、群列表、当前打开会话顶部名，先上屏再兜底重拉
+    for (const c of conversations.value) {
+      if (c.type === 'group' && c.groupId === groupId) c.name = name
+    }
+    for (const g of groups.value) {
+      if (g.id === groupId) g.name = name
+    }
+    if (selected.value?.kind === 'group' && selected.value.groupId === groupId) {
+      selected.value.name = name
+    }
     void (async () => {
       await Promise.all([refreshConversations(), refreshGroups()])
       if (groupSettingsOpen.value && groupSettingsId.value === groupId) {

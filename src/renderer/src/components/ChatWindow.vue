@@ -9,7 +9,7 @@ import GroupSettings from './GroupSettings.vue'
 import MsgVideo from './MsgVideo.vue'
 import MsgAudio from './MsgAudio.vue'
 import UserAvatar from './UserAvatar.vue'
-import type { ServerChatMessage, ConversationItem } from '@shared/server-types'
+import type { ServerChatMessage, ConversationItem, ServerGroupMember } from '@shared/server-types'
 import { convKey, type NotifyScope } from '../utils/notify-manager'
 import { isNearBottom, readPositionToReport, mergeReadPosition } from '../utils/read-receipt'
 import { fileNameOf } from '../utils/file-transfer'
@@ -97,8 +97,8 @@ const canManageGroup = computed(()=> app.canManageGroup)
 
 
 
-// 群成员弹窗数据
-const groupMembers = ref<Array<{ userId: number; nick?: string; avatar?: string; online?: boolean; role: string }>>([])
+// 群成员弹窗与 @ 下拉共用的成员列表
+const groupMembers = ref<ServerGroupMember[]>([])
 
 // ─── @ 提及 ───
 // 输入框里触发 @ 后弹出的成员下拉；选定后在光标处插入 @昵称，并把被提及的人随消息上送。
@@ -108,13 +108,12 @@ const mentionIds = ref<number[]>([])
 const mentionAll = ref(false)
 const mentionEl = ref<HTMLTextAreaElement | null>(null)
 
-// 下拉候选项：首项固定「全体成员」，其后为群成员（按昵称过滤，排除本人）
+// 下拉候选项：排除本人后按昵称关键词过滤（首项「全体成员」在模板里固定展示）
 const mentionOptions = computed(() => {
   const q = mentionQuery.value.trim().toLowerCase()
-  const members = groupMembers.value
-    .filter((m) => m.userId !== server.state.userId)
-    .filter((m) => !q || (m.nick || '').toLowerCase().includes(q))
-  return members
+  return groupMembers.value.filter(
+    (m) => m.userId !== server.state.userId && (!q || (m.nick || '').toLowerCase().includes(q))
+  )
 })
 
 // 触发 @：解析光标前最近一个 @ 与其后的查询串；@ 前须是开头或空白/标点（词边界）
@@ -129,13 +128,14 @@ function refreshMentionState(): void {
   if (prev && !/[\s\p{P}]/u.test(prev)) { mentionOpen.value = false; return }
   mentionQuery.value = draft.value.slice(at + 1, pos)
   mentionOpen.value = true
-  if (groupMembers.value.length === 0) void ensureMentionMembers()
+  if (groupMembers.value.length === 0) void fetchMembers()
 }
 
-async function ensureMentionMembers(): Promise<void> {
+// 拉取当前群成员；成员弹窗与 @ 下拉共用同一份数据
+async function fetchMembers(): Promise<void> {
   if (!selected.value?.groupId) return
   const ack = await window.pantry.serverGroupMembers(selected.value.groupId)
-  const ms = (ack.data as { members?: Array<{ userId: number; nick?: string; avatar?: string; online?: boolean; role: string }> } | undefined)?.members
+  const ms = (ack.data as { members?: ServerGroupMember[] } | undefined)?.members
   if (ack.ok && ms) groupMembers.value = ms
 }
 
@@ -764,10 +764,7 @@ function insertEmoji(e: string): void {
 }
 
 async function loadMembers(): Promise<void> {
-  if (!selected.value?.groupId) return
-  const ack = await window.pantry.serverGroupMembers(selected.value.groupId)
-  const ms = (ack.data as { members?: Array<{ userId: number; nick?: string; avatar?: string; online?: boolean; role: string }> } | undefined)?.members
-  if (ack.ok && ms) groupMembers.value = ms
+  await fetchMembers()
   showMembers.value = true
 }
 
