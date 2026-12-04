@@ -275,6 +275,10 @@ export interface ServerChatMessage {
   content: string
   fileId?: string
   ts: number
+  /** 被 @ 的用户 id 列表 */
+  mentions?: number[]
+  /** 是否 @全体成员 */
+  mentionAll?: boolean
 }
 
 /** 消息被删除推送 */

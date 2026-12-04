@@ -9,7 +9,7 @@ import GroupSettings from './GroupSettings.vue'
 import MsgVideo from './MsgVideo.vue'
 import MsgAudio from './MsgAudio.vue'
 import UserAvatar from './UserAvatar.vue'
-import type { ServerChatMessage, ConversationItem } from '@shared/server-types'
+import type { ServerChatMessage, ConversationItem, ServerGroupMember } from '@shared/server-types'
 import { convKey, type NotifyScope } from '../utils/notify-manager'
 import { isNearBottom, readPositionToReport, mergeReadPosition } from '../utils/read-receipt'
 import { fileNameOf } from '../utils/file-transfer'
@@ -97,8 +97,78 @@ const canManageGroup = computed(()=> app.canManageGroup)
 
 
 
-// 群成员弹窗数据
-const groupMembers = ref<Array<{ userId: number; nick?: string; avatar?: string; online?: boolean; role: string }>>([])
+// 群成员弹窗与 @ 下拉共用的成员列表
+const groupMembers = ref<ServerGroupMember[]>([])
+
+// ─── @ 提及 ───
+// 输入框里触发 @ 后弹出的成员下拉；选定后在光标处插入 @昵称，并把被提及的人随消息上送。
+const mentionOpen = ref(false)
+const mentionQuery = ref('')
+const mentionIds = ref<number[]>([])
+const mentionAll = ref(false)
+const mentionEl = ref<HTMLTextAreaElement | null>(null)
+
+// 下拉候选项：排除本人后按昵称关键词过滤（首项「全体成员」在模板里固定展示）
+const mentionOptions = computed(() => {
+  const q = mentionQuery.value.trim().toLowerCase()
+  return groupMembers.value.filter(
+    (m) => m.userId !== server.state.userId && (!q || (m.nick || '').toLowerCase().includes(q))
+  )
+})
+
+// 触发 @：解析光标前最近一个 @ 与其后的查询串；@ 前须是开头或空白/标点（词边界）
+function refreshMentionState(): void {
+  const el = mentionEl.value
+  if (!el) { mentionOpen.value = false; return }
+  const pos = el.selectionStart ?? draft.value.length
+  const before = draft.value.slice(0, pos)
+  const at = before.lastIndexOf('@')
+  if (at < 0) { mentionOpen.value = false; return }
+  const prev = at > 0 ? draft.value[at - 1] : ''
+  if (prev && !/[\s\p{P}]/u.test(prev)) { mentionOpen.value = false; return }
+  mentionQuery.value = draft.value.slice(at + 1, pos)
+  mentionOpen.value = true
+  if (groupMembers.value.length === 0) void fetchMembers()
+}
+
+// 拉取当前群成员；成员弹窗与 @ 下拉共用同一份数据
+async function fetchMembers(): Promise<void> {
+  if (!selected.value?.groupId) return
+  const ack = await window.pantry.serverGroupMembers(selected.value.groupId)
+  const ms = (ack.data as { members?: ServerGroupMember[] } | undefined)?.members
+  if (ack.ok && ms) groupMembers.value = ms
+}
+
+function chooseMention(userId: number, nick: string): void {
+  const el = mentionEl.value
+  const at = draft.value.lastIndexOf('@')
+  const pos = el?.selectionStart ?? draft.value.length
+  if (at >= 0) {
+    const suffix = draft.value.slice(pos)
+    draft.value = draft.value.slice(0, at) + `@${nick} ` + suffix
+  }
+  if (userId < 0) {
+    mentionAll.value = true
+  } else {
+    if (!mentionIds.value.includes(userId)) mentionIds.value.push(userId)
+  }
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  void nextTick(() => { el?.focus() })
+}
+
+function chooseMentionAll(): void {
+  chooseMention(-1, '全体成员')
+}
+
+// 发送后清空本次已选提及
+function resetMentions(): void {
+  mentionIds.value = []
+  mentionAll.value = false
+  mentionOpen.value = false
+  mentionQuery.value = ''
+}
+
 
 watch(
   () => app.messages.length,
@@ -428,7 +498,12 @@ async function onSend(): Promise<void> {
   if ((!text && !hasFiles) || sending.value) return
   sending.value = true
   try {
-    if (text) { draft.value = ''; await app.sendText(text) }
+    if (text) {
+      const mentionIdsCopy = mentionIds.value.slice()
+      const mentionAllFlag = mentionAll.value
+      draft.value = ''
+      await app.sendText(text, mentionIdsCopy, mentionAllFlag)
+    }
     if (pendingFiles.value.length) {
       const items = pendingFiles.value.slice()
       pendingFiles.value = []
@@ -436,6 +511,7 @@ async function onSend(): Promise<void> {
     }
   } finally {
     sending.value = false
+    resetMentions()
   }
 }
 
@@ -688,10 +764,7 @@ function insertEmoji(e: string): void {
 }
 
 async function loadMembers(): Promise<void> {
-  if (!selected.value?.groupId) return
-  const ack = await window.pantry.serverGroupMembers(selected.value.groupId)
-  const ms = (ack.data as { members?: Array<{ userId: number; nick?: string; avatar?: string; online?: boolean; role: string }> } | undefined)?.members
-  if (ack.ok && ms) groupMembers.value = ms
+  await fetchMembers()
   showMembers.value = true
 }
 
@@ -1310,10 +1383,29 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
           <button class="ctx-item" @click="savePendingImage(); pendingImgMenu = null"><i class="fas fa-save"></i> 保存</button>
           <button class="ctx-item" @click="copyPendingImage(); pendingImgMenu = null"><i class="far fa-copy"></i> 复制</button>
         </div>
+        <div v-if="mentionOpen && selected?.kind !== 'dm'" class="mention-pop">
+          <button class="mention-item mention-all" @click="chooseMentionAll">
+            <i class="fas fa-at"></i>
+            <span>全体成员</span>
+          </button>
+          <button
+            v-for="mem in mentionOptions"
+            :key="mem.userId"
+            class="mention-item"
+            @click="chooseMention(mem.userId, mem.nick || String(mem.userId))"
+          >
+            <UserAvatar :nick="mem.nick" :avatar="mem.avatar" :size="28" />
+            <span class="mention-name">{{ mem.nick || mem.userId }}</span>
+            <span v-if="mem.role === 'owner'" class="member-tag">群主</span>
+          </button>
+          <div v-if="!mentionOptions.length" class="mention-empty">无匹配成员</div>
+        </div>
         <textarea
+          ref="mentionEl"
           v-model="draft"
           class="chat-textarea"
           placeholder="输入消息，Enter 发送"
+          @input="refreshMentionState"
           @keydown.enter.exact.prevent="onSend"
         ></textarea>
         <div class="chat-send-row">
@@ -2003,6 +2095,37 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
 .emoji-item:hover {
   background: #eef1f5;
 }
+/* @ 成员下拉 */
+.mention-pop {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 64px;
+  background: #fff;
+  border: 1px solid var(--dt-border-light);
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.12);
+  max-height: 220px;
+  overflow-y: auto;
+  z-index: 30;
+  padding: 4px 0;
+}
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+.mention-item:hover { background: #f2f5f9; }
+.mention-all { color: var(--dt-primary); font-weight: 600; }
+.mention-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mention-empty { padding: 10px 12px; font-size: 12px; color: #9aa1ab; text-align: center; }
 .pending-list { display: flex; gap: 8px; flex-wrap: wrap; margin: 4px 0; }
 .pending-item { position: relative; display: inline-block; max-width: 200px; }
 .pending-item img { max-width: 200px; max-height: 150px; border-radius: 8px; border: 1px solid #ddd; display: block; }

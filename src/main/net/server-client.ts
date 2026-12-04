@@ -1091,9 +1091,9 @@ export class ServerClient extends EventEmitter {
 
   // ─── 消息 ───────────────────────────────────────────────
 
-  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text'): Promise<Ack & { data?: { id: string } }> {
+  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', mentions?: number[], mentionAll?: boolean): Promise<Ack & { data?: { id: string } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content })
+    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content, mentions, mentionAll })
   }
 
   async groupHistory(groupId: number, beforeTs?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {

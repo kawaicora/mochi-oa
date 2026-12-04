@@ -300,6 +300,7 @@ app.whenReady().then(() => {
       if (w.isMinimized()) w.restore()
       w.show()
       w.focus()
+      w.moveTop()
     }
     return { ok: true }
   })

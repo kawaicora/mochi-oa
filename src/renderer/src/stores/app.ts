@@ -210,6 +210,15 @@ export const useAppStore = defineStore('app', () => {
     if (ack.ok && ack.data) groupSettingsMembers.value = (ack.data as { members: ServerGroupMember[] }).members
     groupSettingsLoading.value = false
   }
+  /** 重拉群/会话列表后，把当前打开的群设置标题快照同步为最新群名 */
+  function syncGroupSettingsName(): void {
+    const gid = groupSettingsId.value
+    if (!gid) return
+    const g = groups.value.find((x) => x.id === gid)
+    if (g) { groupSettingsName.value = g.name; return }
+    const c = conversations.value.find((x) => x.groupId === gid)
+    if (c) groupSettingsName.value = c.name
+  }
   const groupSettingsMyRole = computed(() => groupSettingsMembers.value.find((m) => m.userId === server.state.userId)?.role)
   const canManageGroup = computed(() => groupSettingsMyRole.value === 'owner' || groupSettingsMyRole.value === 'admin')
   const isGroupOwner = computed(() => groupSettingsMyRole.value === 'owner')
@@ -255,9 +264,19 @@ export const useAppStore = defineStore('app', () => {
   async function renameGroup(name: string): Promise<{ ok: boolean; error?: string }> {
     const ack = await window.pantry.serverGroupRename(groupSettingsId.value, name)
     if (ack.ok) {
-      await loadGroupSettings()
-      void refreshConversations()
-      void refreshGroups()
+      const gid = groupSettingsId.value
+      for (const c of conversations.value) {
+        if (c.type === 'group' && c.groupId === gid) c.name = name
+      }
+      for (const g of groups.value) {
+        if (g.id === gid) g.name = name
+      }
+      if (selected.value?.kind === 'group' && selected.value.groupId === gid) {
+        selected.value.name = name
+      }
+      await Promise.all([refreshConversations(), refreshGroups()])
+      void loadGroupSettings()
+      syncGroupSettingsName()
     }
     return { ok: ack.ok, error: ack.error }
   }
@@ -270,10 +289,25 @@ export const useAppStore = defineStore('app', () => {
     if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
   })
 
-  window.pantry.onGroupRenamed(({ groupId }) => {
-    if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
-    void refreshConversations()
-    void refreshGroups()
+  window.pantry.onGroupRenamed(({ groupId, name }) => {
+    if (!groupId || !name) return
+    // 本地即时补丁：会话标签列表、群列表、当前打开会话顶部名，先上屏再兜底重拉
+    for (const c of conversations.value) {
+      if (c.type === 'group' && c.groupId === groupId) c.name = name
+    }
+    for (const g of groups.value) {
+      if (g.id === groupId) g.name = name
+    }
+    if (selected.value?.kind === 'group' && selected.value.groupId === groupId) {
+      selected.value.name = name
+    }
+    void (async () => {
+      await Promise.all([refreshConversations(), refreshGroups()])
+      if (groupSettingsOpen.value && groupSettingsId.value === groupId) {
+        void loadGroupSettings()
+        syncGroupSettingsName()
+      }
+    })()
   })
 
   window.pantry.onGroupInvite((ev) => {
@@ -595,7 +629,10 @@ export const useAppStore = defineStore('app', () => {
     conversations.value = d<{ conversations: ConversationItem[] }>(ack)?.conversations ?? []
     if (selected.value) {
       const cur = conversations.value.find((c) => c.conversationId === selected.value?.conversationId)
-      if (cur && selected.value) selected.value.pinned = cur.pinned
+      if (cur && selected.value) {
+        selected.value.pinned = cur.pinned
+        selected.value.name = cur.name
+      }
     }
   }
 
@@ -1254,14 +1291,14 @@ export const useAppStore = defineStore('app', () => {
     if (/^\/[^/]/.test(s)) return true
     return false
   }
-  async function sendText(text: string): Promise<boolean> {
+  async function sendText(text: string, mentions?: number[], mentionAll?: boolean): Promise<boolean> {
     const s = selected.value
     if (!s || !text.trim()) return false
     // 粘贴的是本地音频文件路径（而非纯文本）→ 走 sendFile 格式检查并记为对应音频格式
     if (isAudioFilePath(text.trim())) return sendFile(text.trim())
     const ack =
       s.kind === 'group' && s.groupId
-        ? await window.pantry.serverChatSend(s.groupId, text.trim(), 'text')
+        ? await window.pantry.serverChatSend(s.groupId, text.trim(), 'text', mentions, mentionAll === true)
         : s.dmUserId
           ? await window.pantry.serverDmSend(s.dmUserId, text.trim(), 'text')
           : null
@@ -1425,6 +1462,13 @@ export const useAppStore = defineStore('app', () => {
     const preview = cardK
       ? `[${APPROVAL_CARD_TITLE[cardK]}] ${cardC?.byNick || ''}：${cardC?.body || ''}`
       : msg.kind === 'text' ? msg.content : msg.kind === 'image' ? '[图片]' : msg.kind === 'video' ? '[视频]' : msg.kind === 'folder' ? '[文件夹]' : '[文件]'
+    // 提及分流：mentionAll → 全员强提醒；mentions 含本人 → 本人强提醒；
+    // 消息带了提及但未命中本人 → 不打扰（不弹通知、不响铃），仅更新未读/预览。
+    const myId = server.state.userId ?? 0
+    const mentionAll = msg.mentionAll === true
+    const mentionList = Array.isArray(msg.mentions) ? msg.mentions : []
+    const mentionedMe = mentionAll || mentionList.includes(myId)
+    const hasMention = mentionAll || mentionList.length > 0
     if (msg.fromId !== server.state.userId) {
       // 统一走通知管理器：它按类型（消息/来电/会议/闹钟）决定弹不弹通知、响不响、响哪个音，
       // 并统一处理全局免打扰、会话级免打扰、以及「正在看这个会话就不打扰」。
@@ -1433,22 +1477,42 @@ export const useAppStore = defineStore('app', () => {
       const notifTarget: NotifTarget = cardK && cardC?.requestId
         ? { ...baseTarget, approvalCard: { cardKind: cardK, requestId: cardC.requestId } }
         : baseTarget
-      void notifyEvent({
-        kind: 'message',
-        title: cardK ? (cardC?.title || APPROVAL_CARD_TITLE[cardK]) : conv?.name ? `新消息：${conv.name}` : '新消息',
-        body: cardK ? (cardC?.byNick ? `${cardC.byNick}：${cardC.body}` : (cardC?.body || '')) : preview,
-        fromId: msg.fromId,
-        scope: msg.type === 'dm'
-          ? { kind: 'dm', id: conv?.dmUserId ?? msg.fromId }
-          : { kind: 'group', id: conv?.groupId ?? msg.conversationId },
-        convKey: convKey(msg.type, msg.conversationId),
-        inCurrentConv: inConv,
-        target: notifTarget,
-        // 普通聊天消息不进居中弹窗：正文只是 [图片]/[文件] 占位，弹窗无法跳转也无意义；
-        // 只走系统通知 + 会话未读角标，点击系统通知按 conversationId 定位会话并加载历史。
-        // 审批卡片保留面板承接摘要与深链。
-        panel: !!cardK
-      })
+      // 被 @ 强提醒：强制弹通知（不受「正在看该会话」抑制），随后定位会话并把窗口前置。
+      if (mentionedMe) {
+        void notifyEvent({
+          kind: 'message',
+          title: cardK ? (cardC?.title || APPROVAL_CARD_TITLE[cardK]) : conv?.name ? `有人@你：${conv.name}` : '有人@你',
+          body: cardK ? (cardC?.byNick ? `${cardC.byNick}：${cardC.body}` : (cardC?.body || '')) : preview,
+          fromId: msg.fromId,
+          scope: msg.type === 'dm'
+            ? { kind: 'dm', id: conv?.dmUserId ?? msg.fromId }
+            : { kind: 'group', id: conv?.groupId ?? msg.conversationId },
+          convKey: convKey(msg.type, msg.conversationId),
+          inCurrentConv: inConv,
+          target: notifTarget,
+          force: true,
+          panel: !!cardK
+        })
+        // 强提醒②：直接定位到对应会话；③：窗口前置（最小化/压后时还原置顶聚焦）
+        void navigateToConversation(msg.conversationId, msg.id)
+        void window.pantry.focusWindow()
+      } else if (!hasMention) {
+        // 无提及：维持现有全员普通通知
+        void notifyEvent({
+          kind: 'message',
+          title: cardK ? (cardC?.title || APPROVAL_CARD_TITLE[cardK]) : conv?.name ? `新消息：${conv.name}` : '新消息',
+          body: cardK ? (cardC?.byNick ? `${cardC.byNick}：${cardC.body}` : (cardC?.body || '')) : preview,
+          fromId: msg.fromId,
+          scope: msg.type === 'dm'
+            ? { kind: 'dm', id: conv?.dmUserId ?? msg.fromId }
+            : { kind: 'group', id: conv?.groupId ?? msg.conversationId },
+          convKey: convKey(msg.type, msg.conversationId),
+          inCurrentConv: inConv,
+          target: notifTarget,
+          panel: !!cardK
+        })
+      }
+      // 带提及但未命中本人：不弹通知、不响铃，仅继续更新未读与预览
     }
     if (conv) {
       const isSelf = msg.fromId === server.state.userId

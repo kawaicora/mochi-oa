@@ -524,8 +524,8 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverChatHistory, (_e, groupId, beforeTs, limit) =>
     serverClient.groupHistory(Number(groupId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
   )
-  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind) =>
-    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind))
+  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind, mentions, mentionAll) =>
+    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind), Array.isArray(mentions) ? mentions : undefined, mentionAll === true)
   )
   ipcMain.handle(IpcChannels.serverDmHistory, (_e, withUserId, beforeTs, limit) =>
     serverClient.dmHistory(Number(withUserId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
