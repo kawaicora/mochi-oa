@@ -290,8 +290,8 @@ const api = {
     safeInvoke(IpcChannels.serverConversationRead, conversationId, lastMessageId && lastMessageId > 0 ? lastMessageId : null),
   serverChatHistory: (groupId: number, beforeTs?: number, limit?: number): Promise<Ack> =>
     safeInvoke(IpcChannels.serverChatHistory, groupId, beforeTs ?? null, limit ?? null),
-  serverChatSend: (groupId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card'): Promise<Ack> =>
-    safeInvoke(IpcChannels.serverChatSend, groupId, content, kind ?? null),
+  serverChatSend: (groupId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card', mentions?: number[], mentionAll?: boolean): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverChatSend, groupId, content, kind ?? null, mentions ?? null, mentionAll === true),
   serverDmHistory: (withUserId: number, beforeTs?: number, limit?: number): Promise<Ack> =>
     safeInvoke(IpcChannels.serverDmHistory, withUserId, beforeTs ?? null, limit ?? null),
   serverDmSend: (toUserId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card'): Promise<Ack> =>
