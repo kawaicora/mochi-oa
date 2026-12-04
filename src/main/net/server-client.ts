@@ -557,6 +557,8 @@ export class ServerClient extends EventEmitter {
     socket.on('rtc:groupCall', (d: RtcGroupCallEvent) => this.emit('rtcGroupCall', d))
     socket.on('rtc:chatMessage', (d: RtcChatMessageEvent) => this.emit('rtcChatMessage', d))
     socket.on('group:members-updated', (d: { groupId: number }) => this.emit('groupMembersUpdated', d))
+    socket.on('group:nick-updated', (d: { groupId: number; userId: number; nick: string }) => this.emit('groupNickUpdated', d))
+    socket.on('group:renamed', (d: { groupId: number; name: string }) => this.emit('groupRenamed', d))
     socket.on('group:invite', (d: GroupInviteEvent) => this.emit('groupInvite', d))
     socket.on('group:dissolved', (d: { groupId: number }) => this.emit('groupDissolved', d))
     socket.on('company:dissolved', (d: { companyId: number }) => this.emit('companyDissolved', d))
@@ -1060,6 +1062,14 @@ export class ServerClient extends EventEmitter {
   async groupDissolve(groupId: number): Promise<Ack> {
     if (!this.socket) return { ok: false, error: '未连接' }
     return emitWithAck(this.socket, 'group:dissolve', { groupId })
+  }
+  async groupSetNick(groupId: number, nick: string): Promise<Ack> {
+    if (!this.socket) return { ok: false, error: '未连接' }
+    return emitWithAck(this.socket, 'group:setNick', { groupId, nick })
+  }
+  async groupRename(groupId: number, name: string): Promise<Ack> {
+    if (!this.socket) return { ok: false, error: '未连接' }
+    return emitWithAck(this.socket, 'group:rename', { groupId, name })
   }
   async companyTransfer(companyId: number, userId: number): Promise<Ack> {
     if (!this.socket) return { ok: false, error: '未连接' }

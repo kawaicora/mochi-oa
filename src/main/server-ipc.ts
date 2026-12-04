@@ -275,6 +275,8 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   })
   serverClient.on('rtcChatMessage', (d) => broadcastToAllWindows(IpcEvents.rtcChatMessage, d))
   serverClient.on('groupMembersUpdated', (d) => broadcastToAllWindows(IpcEvents.groupMembersUpdated, d))
+  serverClient.on('groupNickUpdated', (d) => broadcastToAllWindows(IpcEvents.groupNickUpdated, d))
+  serverClient.on('groupRenamed', (d) => broadcastToAllWindows(IpcEvents.groupRenamed, d))
   serverClient.on('groupInvite', (d) => broadcastToAllWindows(IpcEvents.groupInvite, d))
   serverClient.on('groupDissolved', (d) => broadcastToAllWindows(IpcEvents.groupDissolved, d))
   serverClient.on('companyDissolved', (d) => broadcastToAllWindows(IpcEvents.companyDissolved, d))
@@ -501,6 +503,12 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   )
   ipcMain.handle(IpcChannels.serverGroupDissolve, (_e, groupId) =>
     serverClient.groupDissolve(Number(groupId) || 0)
+  )
+  ipcMain.handle(IpcChannels.serverGroupSetNick, (_e, groupId, nick) =>
+    serverClient.groupSetNick(Number(groupId) || 0, typeof nick === 'string' ? nick : '')
+  )
+  ipcMain.handle(IpcChannels.serverGroupRename, (_e, groupId, name) =>
+    serverClient.groupRename(Number(groupId) || 0, typeof name === 'string' ? name : '')
   )
 
   // 会话 / 聊天

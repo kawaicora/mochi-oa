@@ -87,6 +87,8 @@ export const IpcChannels = {
   serverGroupMyInvites: 'server:group:myInvites',
   serverGroupTransfer: 'server:group:transfer',
   serverGroupDissolve: 'server:group:dissolve',
+  serverGroupSetNick: 'server:group:setNick',
+  serverGroupRename: 'server:group:rename',
 
   // 会话 / 聊天
   serverConversations: 'server:conversations',
@@ -488,6 +490,10 @@ export const IpcEvents = {
   rtcChatMessage: 'server:event:rtc:chatMessage',
   /** 群成员变更（禁言/加人/踢人/设管理员）→ 各端刷新群设置 */
   groupMembersUpdated: 'server:event:group:membersUpdated',
+  /** 群成员昵称变更 → 各端刷新群成员列表 */
+  groupNickUpdated: 'server:event:group:nickUpdated',
+  /** 群名被修改 → 各端刷新群列表与会话标题 */
+  groupRenamed: 'server:event:group:renamed',
   /** 收到群邀请 */
   groupInvite: 'server:event:group:invite',
   groupDissolved: 'server:event:group:dissolved',

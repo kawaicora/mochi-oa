@@ -1,4 +1,4 @@
-import { app, BrowserWindow, desktopCapturer, ipcMain, net, protocol, screen, session, shell, webContents } from 'electron'
+import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, protocol, screen, session, shell, webContents } from 'electron'
 import { existsSync, mkdirSync, appendFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -19,6 +19,7 @@ import { getAutoLaunch, setAutoLaunch, launchedHidden } from './auto-launch'
 import { isElevated } from './elevate'
 import { logMainError, logRendererConsole, patchConsoleToFile } from './log-helper'
 import { checkUpdateJoin } from './check-update'
+import { resolveStartupServer } from './server-probe'
 /**
  * Linux 沙箱兜底（必须在 app ready 之前、越早越好）。
  *
@@ -190,6 +191,29 @@ function switchToMainMode(): void {
   mainWindow.center()
 }
 
+/**
+ * 启动预检：探测可达服务器，全部不可达时弹窗等待用户重试；选择退出则关闭应用。
+ * 探测成功后可达地址已落盘，供后续更新检查与 socket 连接使用。
+ */
+async function ensureStartupServerReachable(): Promise<void> {
+  for (;;) {
+    const reachable = await resolveStartupServer()
+    if (reachable) return
+    const choice = await dialog.showMessageBox({
+      type: 'error',
+      title: '服务器连接失败',
+      message: '所有服务器地址均无法连接，是否重试？',
+      buttons: ['重试', '退出'],
+      defaultId: 0,
+      cancelId: 1
+    })
+    if (choice.response === 1) {
+      app.quit()
+      return
+    }
+  }
+}
+
 app.whenReady().then(() => {
   // 媒体/通知权限：macOS / Linux 明确放行摄像头、麦克风、通知等，其余拒绝并记日志；Windows 保持默认行为不动。
   // 不注册处理器时，非 Windows 端 getUserMedia 可能被 Electron 默认拦截，到不了系统授权弹窗。
@@ -328,8 +352,17 @@ app.whenReady().then(() => {
   })
 
   registerServerIpcHandlers(getMainWindow)
-  checkUpdateJoin("startup").catch((err) => {
-    console.error("自动更新失败", err)
+
+  // 启动预检：先探测可达服务器（用户设置 → 默认 → 备用），全部不可达弹窗重试；通过后再检查更新与建连
+  void ensureStartupServerReachable().then(() => {
+    checkUpdateJoin("startup").catch((err) => {
+      console.error("自动更新失败", err)
+    })
+    const active = loadServerConfig()
+    if (active.serverUrl) {
+      console.log(`serverClient.connect url=${active.serverUrl} token=${active.token ? '有' : '无'}`)
+      serverClient.connect({ serverUrl: active.serverUrl, token: active.token })
+    }
   })
   createWindow()
   initNotifManager(showMainWindow, getMainWindow)
@@ -344,13 +377,6 @@ app.whenReady().then(() => {
       app.quit()
     }
   })
-
-  // 启动即连接已保存的服务器地址（带 token 则自动恢复会话）
-  const cfg = loadServerConfig()
-  if (cfg.serverUrl) {
-    console.log(`serverClient.connect url=${cfg.serverUrl} token=${cfg.token ? '有' : '无'}`)
-    serverClient.connect({ serverUrl: cfg.serverUrl, token: cfg.token })
-  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

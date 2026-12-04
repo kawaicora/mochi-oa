@@ -274,6 +274,8 @@ const api = {
   serverGroupMyInvites: (): Promise<Ack & { data?: { invites: GroupInvitation[] } }> => safeInvoke(IpcChannels.serverGroupMyInvites),
   serverGroupTransfer: (groupId: number, userId: number): Promise<Ack> => safeInvoke(IpcChannels.serverGroupTransfer, groupId, userId),
   serverGroupDissolve: (groupId: number): Promise<Ack> => safeInvoke(IpcChannels.serverGroupDissolve, groupId),
+  serverGroupSetNick: (groupId: number, nick: string): Promise<Ack> => safeInvoke(IpcChannels.serverGroupSetNick, groupId, nick),
+  serverGroupRename: (groupId: number, name: string): Promise<Ack> => safeInvoke(IpcChannels.serverGroupRename, groupId, name),
   serverCompanyTransfer: (companyId: number, userId: number): Promise<Ack> => safeInvoke(IpcChannels.serverCompanyTransfer, companyId, userId),
   serverCompanyDissolve: (companyId: number): Promise<Ack> => safeInvoke(IpcChannels.serverCompanyDissolve, companyId),
   serverUpdateCompanyLogo: (companyId: number, logo: string): Promise<Ack> => safeInvoke(IpcChannels.serverUpdateCompanyLogo, companyId, logo),
@@ -581,6 +583,10 @@ const api = {
   onDevStop: (l: (d: { deviceId?: string }) => void) => subscribe<{ deviceId?: string }>(IpcEvents.devStop, l),
   onDevExecResult: (l: (d: { deviceId?: string; ok?: boolean; exitCode?: number; stdout?: string; stderr?: string }) => void) => subscribe<{ deviceId?: string; ok?: boolean; exitCode?: number; stdout?: string; stderr?: string }>(IpcEvents.devExecResult, l),
   onGroupMembersUpdated: (l: (d: { groupId: number }) => void) => subscribe<{ groupId: number }>(IpcEvents.groupMembersUpdated, l),
+  onGroupNickUpdated: (l: (d: { groupId: number; userId: number; nick: string }) => void) =>
+    subscribe<{ groupId: number; userId: number; nick: string }>(IpcEvents.groupNickUpdated, l),
+  onGroupRenamed: (l: (d: { groupId: number; name: string }) => void) =>
+    subscribe<{ groupId: number; name: string }>(IpcEvents.groupRenamed, l),
   onGroupInvite: (l: (d: GroupInviteEvent) => void) => subscribe<GroupInviteEvent>(IpcEvents.groupInvite, l),
   onGroupDissolved: (l: (d: { groupId: number }) => void) => subscribe<{ groupId: number }>(IpcEvents.groupDissolved, l),
   onCompanyDissolved: (l: (d: { companyId: number }) => void) => subscribe<{ companyId: number }>(IpcEvents.companyDissolved, l),
