@@ -297,6 +297,9 @@ function netTypeLabel(n: any): string {
 function macList(macs: string[] | null): string {
   return Array.isArray(macs) && macs.length ? macs.join('、') : '—'
 }
+function lastLogin(a: DeviceAsset): string {
+  return a.loginHistory && a.loginHistory.length ? a.loginHistory[a.loginHistory.length - 1].lastLoginDate : ''
+}
 function diskSize(d: AssetDisk): string {
   return d.sizeGB ? `${d.sizeGB}G` : '—'
 }
@@ -362,7 +365,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
           <table class="ap-asset-table">
             <thead>
               <tr>
-                <th>主机名</th><th>机器码</th><th>系统</th><th>主板</th><th>MAC</th>
+                <th>主机名</th><th>机器码</th><th>系统</th><th>主板</th><th>MAC</th><th>最近登录</th>
               </tr>
             </thead>
             <tbody>
@@ -372,6 +375,7 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
                 <td>{{ a.os || '—' }}</td>
                 <td>{{ a.board || '—' }}</td>
                 <td class="mono">{{ macList(a.macs) }}</td>
+                <td class="ap-sub">{{ lastLogin(a) ? fmtTime(lastLogin(a)) : '—' }}</td>
               </tr>
             </tbody>
           </table>
