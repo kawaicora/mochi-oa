@@ -27,6 +27,34 @@ const isSelf = (m: ServerGroupMember): boolean => m.userId === myId.value
 /** 当前用户在群内的昵称（群昵称优先，回落全局昵称） */
 const myGroupNick = computed(() => app.groupSettingsMembers.find((m) => m.userId === myId.value)?.nick || '')
 
+/** 应用内输入弹窗（Electron 渲染层不支持 window.prompt，不能用原生 prompt） */
+const promptOpen = ref(false)
+const promptTitle = ref('')
+const promptValue = ref('')
+let promptResolve: ((v: string | null) => void) | null = null
+
+/** 弹出输入框，返回用户输入；取消返回 null */
+function askPrompt(title: string, initial: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    promptTitle.value = title
+    promptValue.value = initial
+    promptResolve = resolve
+    promptOpen.value = true
+  })
+}
+function confirmPrompt(): void {
+  promptOpen.value = false
+  const cb = promptResolve
+  promptResolve = null
+  cb?.(promptValue.value)
+}
+function cancelPrompt(): void {
+  promptOpen.value = false
+  const cb = promptResolve
+  promptResolve = null
+  cb?.(null)
+}
+
 /** 公司成员候选（排除已在群中） */
 const candidates = computed(() => {
   const inGroup = new Set(app.groupSettingsMembers.map((m) => m.userId))
@@ -78,7 +106,7 @@ async function doMute(m: ServerGroupMember): Promise<void> {
     if (r.ok) flash('已解除禁言'); else flash(r.error || '操作失败')
     return
   }
-  const input = window.prompt('禁言时长（秒），0 为立即解禁', '600')
+  const input = await askPrompt('禁言时长（秒），0 为立即解禁', '600')
   if (input === null) return
   const sec = Number(input)
   if (!Number.isFinite(sec) || sec < 0) return flash('时长不合法')
@@ -116,13 +144,13 @@ async function doLeave(): Promise<void> {
   if (r.ok) { app.closeGroupSettings(); void app.refreshConversations(); flash('已退出群'); } else flash(r.error || '退出失败')
 }
 async function doSetNick(): Promise<void> {
-  const input = window.prompt('设置我在群里的昵称（留空可清除自定义昵称）', myGroupNick.value)
+  const input = await askPrompt('设置我在群里的昵称（留空可清除自定义昵称）', myGroupNick.value)
   if (input === null) return
   const r = await app.setGroupNick(input.trim())
   if (r.ok) flash('群昵称已更新'); else flash(r.error || '操作失败')
 }
 async function doRenameGroup(): Promise<void> {
-  const input = window.prompt('修改群名称', app.groupSettingsName)
+  const input = await askPrompt('修改群名称', app.groupSettingsName)
   if (input === null) return
   const name = input.trim()
   if (!name) { flash('群名不能为空'); return }
@@ -238,6 +266,18 @@ function opsOf(m: ServerGroupMember): string[] {
           </div>
         </div>
       </div>
+
+      <!-- 应用内输入弹窗（替代不被 Electron 支持的 window.prompt） -->
+      <div v-if="promptOpen" class="gs-mask" @click.self="cancelPrompt">
+        <div class="gs-prompt">
+          <div class="gs-prompt-title">{{ promptTitle }}</div>
+          <input v-model="promptValue" class="gs-prompt-input" @keyup.enter="confirmPrompt" @keyup.esc="cancelPrompt" />
+          <div class="gs-prompt-actions">
+            <button class="gs-btn" @click="cancelPrompt">取消</button>
+            <button class="gs-btn" @click="confirmPrompt">确定</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -283,4 +323,9 @@ function opsOf(m: ServerGroupMember): string[] {
 .gs-pick-list { overflow-y: auto; padding: 6px; }
 .gs-pick-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; }
 .gs-pick-item:hover { background: #e6f4ff; }
+.gs-prompt { width: 320px; background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
+.gs-prompt-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; color: #333; }
+.gs-prompt-input { width: 100%; border: 1px solid #d9d9d9; border-radius: 6px; padding: 7px 10px; font-size: 13px; outline: none; }
+.gs-prompt-input:focus { border-color: #1677ff; }
+.gs-prompt-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 </style>
