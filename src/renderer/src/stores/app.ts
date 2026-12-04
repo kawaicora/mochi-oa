@@ -210,6 +210,15 @@ export const useAppStore = defineStore('app', () => {
     if (ack.ok && ack.data) groupSettingsMembers.value = (ack.data as { members: ServerGroupMember[] }).members
     groupSettingsLoading.value = false
   }
+  /** 重拉群/会话列表后，把当前打开的群设置标题快照同步为最新群名 */
+  function syncGroupSettingsName(): void {
+    const gid = groupSettingsId.value
+    if (!gid) return
+    const g = groups.value.find((x) => x.id === gid)
+    if (g) { groupSettingsName.value = g.name; return }
+    const c = conversations.value.find((x) => x.groupId === gid)
+    if (c) groupSettingsName.value = c.name
+  }
   const groupSettingsMyRole = computed(() => groupSettingsMembers.value.find((m) => m.userId === server.state.userId)?.role)
   const canManageGroup = computed(() => groupSettingsMyRole.value === 'owner' || groupSettingsMyRole.value === 'admin')
   const isGroupOwner = computed(() => groupSettingsMyRole.value === 'owner')
@@ -255,9 +264,9 @@ export const useAppStore = defineStore('app', () => {
   async function renameGroup(name: string): Promise<{ ok: boolean; error?: string }> {
     const ack = await window.pantry.serverGroupRename(groupSettingsId.value, name)
     if (ack.ok) {
-      await loadGroupSettings()
-      void refreshConversations()
-      void refreshGroups()
+      await Promise.all([refreshConversations(), refreshGroups()])
+      void loadGroupSettings()
+      syncGroupSettingsName()
     }
     return { ok: ack.ok, error: ack.error }
   }
@@ -271,9 +280,13 @@ export const useAppStore = defineStore('app', () => {
   })
 
   window.pantry.onGroupRenamed(({ groupId }) => {
-    if (groupSettingsOpen.value && groupSettingsId.value === groupId) void loadGroupSettings()
-    void refreshConversations()
-    void refreshGroups()
+    void (async () => {
+      await Promise.all([refreshConversations(), refreshGroups()])
+      if (groupSettingsOpen.value && groupSettingsId.value === groupId) {
+        void loadGroupSettings()
+        syncGroupSettingsName()
+      }
+    })()
   })
 
   window.pantry.onGroupInvite((ev) => {
@@ -595,7 +608,10 @@ export const useAppStore = defineStore('app', () => {
     conversations.value = d<{ conversations: ConversationItem[] }>(ack)?.conversations ?? []
     if (selected.value) {
       const cur = conversations.value.find((c) => c.conversationId === selected.value?.conversationId)
-      if (cur && selected.value) selected.value.pinned = cur.pinned
+      if (cur && selected.value) {
+        selected.value.pinned = cur.pinned
+        selected.value.name = cur.name
+      }
     }
   }
 
