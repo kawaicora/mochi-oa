@@ -10,6 +10,7 @@ import os from 'node:os'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { getClientLocation } from './location'
+import { getMachineId } from '../machine-id'
 import { decodeUrlPath } from '../url-name'
 import { reportServerFailure } from '../server-config'
 import { constants, publicEncrypt, randomUUID } from 'node:crypto'
@@ -58,6 +59,13 @@ import { SfuAckFields } from '../../shared/sfu'
 /** 上报给服务端的设备标识（用于登录会话列表 / 新设备登录弹窗） */
 function buildDeviceLabel(): string {
   return `MochiOA ${os.type()} ${os.release()} ${os.arch()}`
+}
+
+/** 登录/注册附带的 clientInfo：IP 归属地 + 稳定机器码（主板/CPU 混合哈希）。 */
+async function buildClientInfo(): Promise<Record<string, unknown>> {
+  const loc = await getClientLocation()
+  const machine = await getMachineId()
+  return { ...loc, machine }
 }
 
 export interface ServerClientOptions {
@@ -656,7 +664,7 @@ export class ServerClient extends EventEmitter {
     if (!(await this.ensurePublicKey(true))) return { ok: false, error: '获取注册加密公钥失败' }
     let enc = this.encryptCreds({ username, password })
     if (!enc) return { ok: false, error: '注册凭据加密失败' }
-    const ci = await getClientLocation()
+    const ci = await buildClientInfo()
     let ack = await emitWithAck<{ token: string; user: UserInfo; companies: CompanyMembership[] }>(
       sock, 'auth:register', { enc, nick, email, code, device: buildDeviceLabel(), clientInfo: ci }
     )
@@ -707,7 +715,7 @@ export class ServerClient extends EventEmitter {
     // 或服务端重启之后，用缓存的旧公钥加密出来的密文服务端解不开，
     // 表现就是「用户名密码明明是对的，却提示登录失败」。
     if (!(await this.ensurePublicKey(true))) return { ok: false, error: '获取登录加密公钥失败' }
-    const ci = await getClientLocation()
+    const ci = await buildClientInfo()
     const buildPayload = (): Record<string, unknown> => (code ? { account, code } : { account, password })
     let enc = this.encryptCreds(buildPayload())
     if (!enc) return { ok: false, error: '登录凭据加密失败' }
@@ -1192,6 +1200,11 @@ export class ServerClient extends EventEmitter {
   async adminListDevices(): Promise<Ack> {
     if (!this.socket) return { ok: false, error: '未连接' }
     return emitWithAck(this.socket, 'admin:listDevices', {})
+  }
+
+  async adminListDeviceAssets(): Promise<Ack> {
+    if (!this.socket) return { ok: false, error: '未连接' }
+    return emitWithAck(this.socket, 'admin:listDeviceAssets', {})
   }
 
   async adminListUsers(): Promise<Ack> {

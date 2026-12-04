@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 
 interface Room {
   id: string
@@ -15,6 +15,34 @@ interface Device {
   ip: string
   online: boolean
   remote: boolean
+  sys?: { info?: Record<string, any>; perf?: Record<string, any>; ts?: number }
+}
+interface AssetLoginEntry {
+  userId?: number
+  username: string
+  lastLoginDate: string
+  ip?: string
+}
+interface AssetDisk {
+  name: string
+  vendor?: string
+  sizeGB?: number
+  type?: string
+  interfaceType?: string
+}
+interface DeviceAsset {
+  id: number
+  machineCode: string
+  hostname: string
+  os: string
+  board: string
+  mem: string
+  loginHistory: AssetLoginEntry[] | null
+  cpus: any[] | null
+  gpus: any[] | null
+  macs: string[] | null
+  diskList: AssetDisk[] | null
+  netDevices: any[] | null
 }
 
 const emit = defineEmits<{ joinRoom: [roomId: string] }>()
@@ -22,11 +50,15 @@ const emit = defineEmits<{ joinRoom: [roomId: string] }>()
 const verified = ref(false)
 const verifying = ref(true)
 const authError = ref('')
-const activeTab = ref<'rooms' | 'devices' | 'update'>('rooms')
+const activeTab = ref<'rooms' | 'devices' | 'update' | 'assets'>('rooms')
 const selectedDevice = ref<Device | null>(null)
 
 const rooms = ref<Room[]>([])
 const devices = ref<Device[]>([])
+const assets = ref<DeviceAsset[]>([])
+const selectedAsset = ref<DeviceAsset | null>(null)
+
+function selectAsset(a: DeviceAsset): void { selectedAsset.value = a }
 // dev:view 返回的完整 sys 数据（info + perf）
 const devInfo = ref<Record<string, any> | null>(null)
 const devPerf = ref<Record<string, any> | null>(null)
@@ -111,6 +143,7 @@ async function doVerify(): Promise<void> {
       verified.value = true
       void loadRooms()
       void loadDevices()
+      void loadAssets()
       startRefresh()
     } else {
       authError.value = ack.error || '无权限'
@@ -138,11 +171,26 @@ async function loadDevices(): Promise<void> {
   } catch (e) { console.warn('[admin] listDevices failed:', e) }
 }
 
+async function loadAssets(): Promise<void> {
+  try {
+    const ack = await window.pantry.serverAdminListDeviceAssets()
+    const data = ack.data as { devices?: DeviceAsset[] } | undefined
+    if (ack.ok && data?.devices) assets.value = data.devices
+  } catch (e) { console.warn('[admin] listDeviceAssets failed:', e) }
+}
+
+function fmtTime(v?: string): string {
+  if (!v) return '—'
+  const d = new Date(v)
+  return Number.isNaN(d.getTime()) ? v : d.toLocaleString()
+}
+
 function startRefresh(): void {
   if (refreshTimer) clearInterval(refreshTimer)
   refreshTimer = setInterval(() => {
     void loadRooms()
     void loadDevices()
+    void loadAssets()
     // 如果已选中设备，刷新其 sys 数据
     if (selectedDevice.value) void loadDeviceSys(selectedDevice.value)
   }, 5000)
@@ -197,15 +245,16 @@ async function loadDeviceSys(d: Device): Promise<void> {
 async function selectDevice(d: Device): Promise<void> {
   selectedDevice.value = d
   execOutput.value = ''
-  // 立即用列表里的基础信息填充，不卡在"加载中"
-  devInfo.value = {
+  // 先用列表快照里携带的 sys 填充，避免卡在“加载中”；后台再 dev:view 拉最新
+  const snapInfo = d.sys?.info
+  const snapPerf = d.sys?.perf
+  devInfo.value = snapInfo ? { ...snapInfo } : {
     hostname: d.name,
     type: d.os,
     ips: [{ address: d.ip }],
     username: d.username,
   }
-  devPerf.value = null
-  // 后台拉详细信息
+  devPerf.value = snapPerf ? { ...snapPerf } : null
   await loadDeviceSys(d)
 }
 
@@ -220,6 +269,39 @@ function fmtBytes(b: number): string {
   if (!b) return '—'
   const gb = b / (1024 * 1024 * 1024)
   return gb >= 100 ? gb.toFixed(0) + ' GB' : gb.toFixed(1) + ' GB'
+}
+
+// ─── 结构化硬件明细（资产管理）──────────────────────────────
+const hw = computed<Record<string, any> | null>(() => devInfo.value?.hardware ?? null)
+const hwCpu = computed<any[]>(() => hw.value?.cpu ?? [])
+const hwMemory = computed<any[]>(() => hw.value?.memory ?? [])
+const hwGpus = computed<any[]>(() => hw.value?.gpus ?? [])
+const hwDisplays = computed<any[]>(() => hw.value?.displays ?? [])
+const hwAudio = computed<any[]>(() => hw.value?.audio ?? [])
+const hwNet = computed<any[]>(() => hw.value?.networks ?? [])
+
+const joinNonEmpty = (...parts: Array<string | number | null | undefined>): string =>
+  parts.map((p) => (p == null ? '' : String(p).trim())).filter(Boolean).join(' ') || '—'
+
+function resText(d: any): string {
+  const r = d.resX && d.resY ? `${d.resX}×${d.resY}` : ''
+  const hz = d.refreshHz ? `@${d.refreshHz}Hz` : ''
+  return joinNonEmpty(r, hz)
+}
+function netTypeLabel(n: any): string {
+  if (n.wireless) return 'WiFi'
+  if (n.virtual) return '虚拟'
+  if (n.internal) return '回环'
+  return n.type || '网卡'
+}
+function macList(macs: string[] | null): string {
+  return Array.isArray(macs) && macs.length ? macs.join('、') : '—'
+}
+function lastLogin(a: DeviceAsset): string {
+  return a.loginHistory && a.loginHistory.length ? a.loginHistory[a.loginHistory.length - 1].lastLoginDate : ''
+}
+function diskSize(d: AssetDisk): string {
+  return d.sizeGB ? `${d.sizeGB}G` : '—'
 }
 const roomTypeLabel = (t: string) => ({ conf: '会议', dm: '私聊', group: '群聊' } as Record<string, string>)[t] || t
 
@@ -242,6 +324,9 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
         </button>
         <button :class="{ on: activeTab === 'devices' && !selectedDevice }" @click="activeTab = 'devices'">
           <i class="fas fa-desktop"></i> 在线设备 <span class="ap-badge">{{ devices.filter(d => d.online).length }}</span>
+        </button>
+        <button :class="{ on: activeTab === 'assets' && !selectedDevice }" @click="activeTab = 'assets'; selectedDevice = null">
+          <i class="fas fa-history"></i> 登录历史 <span class="ap-badge">{{ assets.length }}</span>
         </button>
         <button :class="{ on: activeTab === 'update' && !selectedDevice }" @click="activeTab = 'update'; selectedDevice = null">
           <i class="fas fa-upload"></i> 更新发布
@@ -271,6 +356,83 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
           <div class="ap-card-sub">{{ d.username }} · {{ d.os.split(' ')[0] }}</div>
           <span class="ap-status" :class="d.online ? 'on' : 'off'">{{ d.online ? '在线' : '离线' }}</span>
         </div>
+      </div>
+
+      <!-- 设备登录历史（含离线，按机器码去重） -->
+      <div v-else-if="activeTab === 'assets' && !selectedDevice" class="ap-asset">
+        <div v-if="assets.length === 0" class="ap-empty">暂无登录记录</div>
+        <template v-else>
+          <table class="ap-asset-table">
+            <thead>
+              <tr>
+                <th>主机名</th><th>机器码</th><th>系统</th><th>主板</th><th>MAC</th><th>最近登录</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="a in assets" :key="a.id" :class="{ sel: selectedAsset?.id === a.id }" @click="selectAsset(a)">
+                <td>{{ a.hostname || '—' }}</td>
+                <td class="mono">{{ a.machineCode }}</td>
+                <td>{{ a.os || '—' }}</td>
+                <td>{{ a.board || '—' }}</td>
+                <td class="mono">{{ macList(a.macs) }}</td>
+                <td class="ap-sub">{{ lastLogin(a) ? fmtTime(lastLogin(a)) : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <div v-if="selectedAsset" class="ap-asset-detail">
+            <div class="ap-asset-detail-head">
+              <span class="ap-asset-detail-title">{{ selectedAsset.hostname || selectedAsset.machineCode }}</span>
+              <button class="ap-btn-sm" @click="selectedAsset = null">关闭</button>
+            </div>
+            <div class="ap-asset-grid">
+              <div><label>机器码</label><span class="mono">{{ selectedAsset.machineCode }}</span></div>
+              <div><label>系统</label><span>{{ selectedAsset.os || '—' }}</span></div>
+              <div><label>主板</label><span>{{ selectedAsset.board || '—' }}</span></div>
+              <div><label>内存</label><span>{{ selectedAsset.mem ? fmtBytes(Number(selectedAsset.mem)) : '—' }}</span></div>
+              <div><label>出口 MAC</label><span class="mono">{{ macList(selectedAsset.macs) }}</span></div>
+            </div>
+
+            <div class="ap-asset-section" v-if="selectedAsset.loginHistory && selectedAsset.loginHistory.length">
+              <div class="ap-asset-section-title">登录历史</div>
+              <div v-for="(h, i) in selectedAsset.loginHistory" :key="i" class="ap-history-row">
+                <span class="mono">{{ h.username || '—' }}</span>
+                <span v-if="h.userId" class="ap-sub">ID {{ h.userId }}</span>
+                <span class="mono ap-sub">{{ h.ip || '—' }}</span>
+                <span class="ap-sub">{{ fmtTime(h.lastLoginDate) }}</span>
+              </div>
+            </div>
+
+            <div class="ap-asset-section" v-if="selectedAsset.cpus && selectedAsset.cpus.length">
+              <div class="ap-asset-section-title">CPU</div>
+              <div v-for="(c, i) in selectedAsset.cpus" :key="i" class="ap-asset-line">
+                {{ joinNonEmpty(c.manufacturer, c.brand || c.model) }}<span v-if="c.cores" class="ap-sub"> · {{ c.cores }} 核</span><span v-if="c.speedGHz" class="ap-sub"> · {{ c.speedGHz }}GHz</span>
+              </div>
+            </div>
+
+            <div class="ap-asset-section" v-if="selectedAsset.gpus && selectedAsset.gpus.length">
+              <div class="ap-asset-section-title">显卡</div>
+              <div v-for="(g, i) in selectedAsset.gpus" :key="i" class="ap-asset-line">
+                {{ joinNonEmpty(g.vendor, g.model) }}<span v-if="g.vramGB" class="ap-sub"> · {{ g.vramGB }}GB</span><span v-if="g.driver" class="ap-sub"> · {{ g.driver }}</span>
+              </div>
+            </div>
+
+            <div class="ap-asset-section" v-if="selectedAsset.diskList && selectedAsset.diskList.length">
+              <div class="ap-asset-section-title">磁盘</div>
+              <div v-for="(d, i) in selectedAsset.diskList" :key="i" class="ap-asset-line">
+                {{ d.name }}<span class="ap-sub"> · {{ diskSize(d) }}</span><span v-if="d.interfaceType" class="ap-sub"> · {{ d.interfaceType }}</span>
+              </div>
+            </div>
+
+            <div class="ap-asset-section" v-if="selectedAsset.netDevices && selectedAsset.netDevices.length">
+              <div class="ap-asset-section-title">网卡</div>
+              <div v-for="(n, i) in selectedAsset.netDevices" :key="i" class="ap-asset-line">
+                {{ netTypeLabel(n) }}<span class="mono ap-sub"> · {{ n.mac || '—' }}</span><span class="ap-sub"> · {{ n.ip4 || '—' }}</span>
+              </div>
+            </div>
+
+          </div>
+        </template>
       </div>
 
       <!-- 更新发布 -->
@@ -313,6 +475,83 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
           <div v-if="devInfo.uptime"><label>运行时长</label><span>{{ fmtUptime(devInfo.uptime) }}</span></div>
         </div>
         <div v-else class="ap-empty">正在加载系统信息…</div>
+
+        <!-- 专业硬件明细（资产管理） -->
+        <div v-if="hw" class="ap-hw">
+          <!-- CPU -->
+          <div v-if="hwCpu.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-microchip"></i> CPU（{{ hwCpu.length }}）</label>
+            <div v-for="(c, i) in hwCpu" :key="'cpu' + i" class="ap-hw-row">
+              <span class="ap-hw-name">{{ joinNonEmpty(c.manufacturer, c.brand, c.model) }}</span>
+              <span class="ap-hw-meta">
+                {{ c.speedGHz ? c.speedGHz + ' GHz' : '' }} · {{ c.physicalCores || c.cores }} 核{{ c.sockets > 1 ? ' · ' + c.sockets + ' 颗' : '' }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 内存条 -->
+          <div v-if="hwMemory.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-memory"></i> 内存（{{ hwMemory.length }} 条）</label>
+            <div v-for="(m, i) in hwMemory" :key="'mem' + i" class="ap-hw-row">
+              <span class="ap-hw-name">{{ m.sizeGB ? m.sizeGB + ' GB' : '—' }}{{ m.type ? ' · ' + m.type : '' }}</span>
+              <span class="ap-hw-meta">
+                {{ m.clockSpeedMHz ? m.clockSpeedMHz + ' MHz' : '' }}{{ m.manufacturer ? ' · ' + m.manufacturer : '' }}{{ m.partNum ? ' · ' + m.partNum : '' }}{{ m.bank ? ' · 插槽 ' + m.bank : '' }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 显卡 -->
+          <div v-if="hwGpus.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-film"></i> 显卡（{{ hwGpus.length }}）</label>
+            <div v-for="(g, i) in hwGpus" :key="'gpu' + i" class="ap-hw-row">
+              <span class="ap-hw-name">{{ joinNonEmpty(g.vendor, g.model) }}</span>
+              <span class="ap-hw-meta">
+                {{ g.vramGB ? g.vramGB + ' GB' : '' }}{{ g.driver ? ' · 驱动 ' + g.driver : '' }}{{ g.cores ? ' · ' + g.cores + ' 核' : '' }}
+              </span>
+            </div>
+          </div>
+
+          <!-- 显示器 -->
+          <div v-if="hwDisplays.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-desktop"></i> 显示器（{{ hwDisplays.length }}）</label>
+            <div v-for="(d, i) in hwDisplays" :key="'disp' + i" class="ap-hw-row">
+              <span class="ap-hw-name">
+                {{ joinNonEmpty(d.vendor, d.model) }}
+                <em v-if="d.main" class="ap-hw-tag">主显示器</em>
+                <em v-if="d.builtin" class="ap-hw-tag">内置</em>
+              </span>
+              <span class="ap-hw-meta">{{ resText(d) }}{{ d.connection ? ' · ' + d.connection : '' }}{{ d.serial ? ' · SN ' + d.serial : '' }}</span>
+            </div>
+          </div>
+
+          <!-- 音频输入 / 输出 -->
+          <div v-if="hwAudio.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-volume-up"></i> 音频设备（{{ hwAudio.length }}）</label>
+            <div v-for="(a, i) in hwAudio" :key="'au' + i" class="ap-hw-row">
+              <span class="ap-hw-name">
+                {{ joinNonEmpty(a.name, a.manufacturer) }}
+                <em v-if="a.default" class="ap-hw-tag">默认</em>
+                <em v-if="a.input" class="ap-hw-tag">输入</em>
+                <em v-if="a.output" class="ap-hw-tag">输出</em>
+              </span>
+              <span class="ap-hw-meta">{{ [a.type, a.status].filter(Boolean).join(' · ') || '—' }}</span>
+            </div>
+          </div>
+
+          <!-- 网卡（含 WiFi） -->
+          <div v-if="hwNet.length" class="ap-hw-section">
+            <label class="ap-hw-title"><i class="fas fa-network-wired"></i> 网卡（{{ hwNet.length }}）</label>
+            <div v-for="(n, i) in hwNet" :key="'net' + i" class="ap-hw-row">
+              <span class="ap-hw-name">
+                {{ joinNonEmpty(n.ifaceName, n.iface) }}
+                <em class="ap-hw-tag">{{ netTypeLabel(n) }}</em>
+              </span>
+              <span class="ap-hw-meta">
+                {{ [n.ip4, n.ip6].filter(Boolean).join(' / ') || '无 IP' }}{{ n.mac ? ' · MAC ' + n.mac : '' }}{{ n.speedMbps ? ' · ' + n.speedMbps + ' Mbps' : '' }} · {{ n.operstate || '—' }}
+              </span>
+            </div>
+          </div>
+        </div>
 
         <!-- 实时图表 + 磁盘 -->
         <div class="ap-charts-row">
@@ -404,6 +643,27 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
 .ap-status.on { background: #e6f9e6; color: #2a9d3a; }
 .ap-status.off { background: #f0f0f0; color: #999; }
 
+.ap-asset { flex: 1; overflow: auto; padding: 14px; }
+.ap-asset-table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; border-radius: 10px; overflow: hidden; }
+.ap-asset-table th, .ap-asset-table td { padding: 8px 10px; border-bottom: 1px solid var(--dt-border-light); text-align: left; white-space: nowrap; }
+.ap-asset-table th { color: var(--dt-text-2); font-weight: 600; background: #f7f9fc; }
+.ap-asset-table tr.off { opacity: .55; }
+.ap-asset-table tr.sel { background: #e3edff; }
+.ap-asset-table .mono { font-family: ui-monospace, SFMono-Regular, monospace; }
+.ap-asset-table .ap-status { position: static; }
+.ap-asset-detail { margin-top: 14px; background: #fff; border-radius: 10px; padding: 14px 16px; }
+.ap-asset-detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.ap-asset-detail-title { font-weight: 600; font-size: 14px; }
+.ap-asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 18px; }
+.ap-asset-grid > div { display: flex; gap: 8px; font-size: 12px; }
+.ap-asset-grid label { color: var(--dt-text-2); min-width: 72px; }
+.ap-asset-section { margin-top: 14px; }
+.ap-asset-section-title { font-weight: 600; font-size: 12px; color: var(--dt-text-2); margin-bottom: 6px; }
+.ap-asset-line { font-size: 12px; padding: 3px 0; }
+.ap-history-row { display: flex; gap: 12px; align-items: center; font-size: 12px; padding: 4px 0; border-bottom: 1px dashed var(--dt-border-light); }
+.ap-asset-meta { margin-top: 12px; display: flex; gap: 16px; font-size: 11px; color: var(--dt-text-2); }
+.ap-sub { color: var(--dt-text-2); }
+
 .ap-detail { flex: 1; overflow-y: auto; padding: 16px 20px; width: 100%; box-sizing: border-box; }
 .ap-detail h3 { margin: 0 0 14px; font-size: 16px; }
 .ap-detail-sub { font-size: 12px; color: #999; font-weight: normal; margin-left: 8px; }
@@ -411,6 +671,15 @@ onUnmounted(() => { if (refreshTimer) clearInterval(refreshTimer); offUploadProg
 .ap-info-grid > div { font-size: 12px; }
 .ap-info-grid label { display: block; color: #999; margin-bottom: 2px; }
 .ap-info-grid span { color: var(--dt-text); }
+.ap-hw { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.ap-hw-section { background: #fff; padding: 14px 16px; border-radius: 10px; }
+.ap-hw-title { display: flex; align-items: center; gap: 6px; color: var(--dt-text); font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.ap-hw-title i { color: var(--dt-primary); }
+.ap-hw-row { padding: 6px 0; border-top: 1px dashed #eee; font-size: 12px; }
+.ap-hw-row:first-of-type { border-top: none; }
+.ap-hw-name { display: block; color: var(--dt-text); margin-bottom: 2px; }
+.ap-hw-meta { display: block; color: #999; font-size: 11px; }
+.ap-hw-tag { font-style: normal; background: #eef3ff; color: var(--dt-primary); border-radius: 6px; padding: 0 6px; font-size: 10px; margin-left: 6px; }
 
 .ap-charts-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
 .ap-charts { background: #fff; padding: 14px; border-radius: 10px; display: flex; flex-direction: column; gap: 10px; }

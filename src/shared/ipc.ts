@@ -114,6 +114,7 @@ export const IpcChannels = {
   serverAdminVerify: 'server:admin:verify',
   serverAdminListRooms: 'server:admin:listRooms',
   serverAdminListDevices: 'server:admin:listDevices',
+  serverAdminListDeviceAssets: 'server:admin:listDeviceAssets',
   serverAdminListUsers: 'server:admin:listUsers',
   serverAdminSysInfo: 'server:admin:sysInfo',
   serverAdminSysPerf: 'server:admin:sysPerf',
