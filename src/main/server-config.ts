@@ -58,12 +58,39 @@ function configPath(): string {
   return join(app.getPath('userData'), 'server-config.json')
 }
 
-/** 默认下载目录：Documents/麻薯 */
+/** 默认下载目录：Documents/麻薯（每次运行动态解析，跟随系统「文档」目录的位置迁移） */
 function defaultDownloadDir(): string {
   try {
     return join(app.getPath('documents'), '麻薯')
   } catch {
     return join(app.getPath('home'), '麻薯')
+  }
+}
+
+/**
+ * 解析实际下载目录。配置里 downloadDir 为空 = 未自定义，走动态默认目录；
+ * 填了绝对路径但该目录已不存在（系统把「文档」迁走、或自定义目录被删）时，
+ * 不再死守旧路径，回退到当前系统文档目录下的默认目录。
+ */
+function resolveDownloadDir(stored: unknown): string {
+  const s = typeof stored === 'string' ? stored.trim() : ''
+  if (!s) return defaultDownloadDir()
+  try {
+    if (existsSync(s)) return s
+  } catch {
+    // 存在性检查失败按目录已失效处理，回退默认
+  }
+  return defaultDownloadDir()
+}
+
+/** 读磁盘上持久化的原始 downloadDir（未解析）；配置缺失/损坏返回空串（=用默认目录） */
+function readStoredDownloadDir(): string {
+  try {
+    if (!existsSync(configPath())) return ''
+    const parsed = JSON.parse(readFileSync(configPath(), 'utf-8')) as Record<string, unknown>
+    return typeof parsed.downloadDir === 'string' ? parsed.downloadDir.trim() : ''
+  } catch {
+    return ''
   }
 }
 
@@ -73,6 +100,7 @@ function defaultConfig(): ServerSettings {
     token: '',
     fileTransferMode: 'local',
     downloadDir: defaultDownloadDir(),
+    downloadDirStored: '',
     autoDownload: true,
     audioSampleRate: 48000,
     audioChannels: 2,
@@ -155,7 +183,8 @@ export function loadServerConfig(): ServerSettings {
           : defaultServerUrl(),
       token: typeof parsed.token === 'string' ? parsed.token : '',
       fileTransferMode: normalizeMode(parsed.fileTransferMode),
-      downloadDir: typeof parsed.downloadDir === 'string' && parsed.downloadDir.trim() ? parsed.downloadDir.trim() : fallback.downloadDir,
+      downloadDir: resolveDownloadDir(parsed.downloadDir),
+      downloadDirStored: typeof parsed.downloadDir === 'string' ? parsed.downloadDir.trim() : '',
       autoDownload: typeof parsed.autoDownload === 'boolean' ? parsed.autoDownload : true,
       audioSampleRate: typeof parsed.audioSampleRate === 'number' && parsed.audioSampleRate > 0 ? parsed.audioSampleRate : 48000,
       audioChannels: parsed.audioChannels === 1 || parsed.audioChannels === 2 ? parsed.audioChannels : 2,
@@ -209,10 +238,13 @@ export function saveServerConfig(patch: Partial<ServerSettings>): ServerSettings
       patch.fileTransferMode === 'local' || patch.fileTransferMode === 'server'
         ? patch.fileTransferMode
         : current.fileTransferMode,
+    // downloadDir 持久化只存「用户显式选择的绝对路径」；空串=回到动态默认目录。
+    // 字符串（含空串）按传入值落盘；undefined/非字符串才保留磁盘上的旧值，避免把
+    // 当时的默认绝对路径固化——系统迁移「文档」目录后旧路径失效。
     downloadDir:
-      typeof patch.downloadDir === 'string' && patch.downloadDir.trim()
+      typeof patch.downloadDir === 'string'
         ? patch.downloadDir.trim()
-        : current.downloadDir,
+        : readStoredDownloadDir(),
     autoDownload:
       typeof patch.autoDownload === 'boolean' ? patch.autoDownload : current.autoDownload,
     audioSampleRate:

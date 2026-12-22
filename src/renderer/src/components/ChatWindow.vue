@@ -8,6 +8,7 @@ import MediaPreview from './MediaPreview.vue'
 import GroupSettings from './GroupSettings.vue'
 import MsgVideo from './MsgVideo.vue'
 import MsgAudio from './MsgAudio.vue'
+import HistoryPanel from './HistoryPanel.vue'
 import UserAvatar from './UserAvatar.vue'
 import type { ServerChatMessage, ConversationItem, ServerGroupMember } from '@shared/server-types'
 import { convKey, type NotifyScope } from '../utils/notify-manager'
@@ -31,6 +32,7 @@ const sending = ref(false)
 const showMembers = ref(false)
 const showMsgMenu = ref<{ id: string; x: number; y: number } | null>(null)
 const showEmoji = ref(false)
+const showHistory = ref(false)
 const dlToast = ref('')
 let dlToastTimer: ReturnType<typeof setTimeout> | undefined
 function flashToast(msg: string): void {
@@ -201,21 +203,34 @@ watch(
   }
 )
 
-// 通知点击定位到具体消息：历史拉取是异步的，轮询等待对应行上屏后滚动到可视区并高亮
+/** 等待目标消息行上屏；命中返回该行，超时返回 null */
+async function waitMessageRow(mid: string, tries: number, interval: number): Promise<HTMLElement | null> {
+  for (let i = 0; i < tries; i++) {
+    await nextTick()
+    const row = msgListEl.value?.querySelector(`[data-mid="${CSS.escape(mid)}"]`)
+    if (row) return row as HTMLElement
+    await new Promise((r) => setTimeout(r, interval))
+  }
+  return null
+}
+
+// 通知点击定位到具体消息：先等首批上屏；不在首批则逐页向上翻更早消息，直到命中或到底
 watch(
   () => app.focusMessageId,
   async (mid) => {
     if (!mid) return
-    for (let i = 0; i < 10; i++) {
-      await nextTick()
-      const row = msgListEl.value?.querySelector(`[data-mid="${CSS.escape(mid)}"]`)
-      if (row) {
-        row.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        row.classList.add('msg-row-focus')
-        setTimeout(() => row.classList.remove('msg-row-focus'), 2600)
-        break
-      }
-      await new Promise((r) => setTimeout(r, 120))
+    let row = await waitMessageRow(mid, 10, 120)
+    let pages = 0
+    while (!row && !app.historyNoMore && pages < 50) {
+      const prepended = await app.loadEarlierHistory()
+      pages += 1
+      if (prepended === 0) break
+      row = await waitMessageRow(mid, 6, 120)
+    }
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      row.classList.add('msg-row-focus')
+      setTimeout(() => row.classList.remove('msg-row-focus'), 2600)
     }
     app.focusMessageId = null
   }
@@ -239,8 +254,19 @@ function shouldStickToBottom(): boolean {
   const mine = !!last && last.fromId === myId.value
   return mine || nearBottom()
 }
-function onListScroll(): void {
+/** 距顶部多少 px 内触发加载更早消息 */
+const TOP_THRESHOLD = 60
+async function onListScroll(): Promise<void> {
   if (newBelow.value && nearBottom()) newBelow.value = false
+  const el = msgListEl.value
+  if (!el || el.scrollTop > TOP_THRESHOLD) return
+  if (app.historyLoadingMore || app.historyNoMore) return
+  const oldHeight = el.scrollHeight
+  const prepended = await app.loadEarlierHistory()
+  if (prepended > 0) {
+    await nextTick()
+    el.scrollTop = el.scrollHeight - oldHeight
+  }
 }
 function jumpToBottom(): void {
   newBelow.value = false
@@ -879,9 +905,11 @@ async function onDownload(): Promise<void> {
   if (!id) return
   const m = app.messages.find((x) => x.id === id)
   if (!m) return
-  // 自动下载开关开着时收到即已下载到本地；避免右键重复下载（不生成 xxx (1) 副本）
-  if (app.localCache[id]?.path) {
-    flashToast(`已下载 → ${app.localCache[id]!.path}`)
+  // 自动下载开关开着时收到即已下载到本地；避免右键重复下载（不生成 xxx (1) 副本）。
+  // 缓存路径可能已被用户移动/删除，先校验仍存在才视为已下载，否则继续走下载。
+  const cached = await app.resolveValidCache(id)
+  if (cached?.path) {
+    flashToast(`已下载 → ${cached.path}`)
     return
   }
   if (m.kind === 'folder') {
@@ -908,7 +936,8 @@ async function onOpenFileLocation(): Promise<void> {
   if (!id) return
   const m = app.messages.find((x) => x.id === id)
   if (!m) return
-  let path = app.localCache[id]?.path
+  const cached = await app.resolveValidCache(id)
+  let path = cached?.path
   if (!path) {
     if (m.kind === 'folder') {
       const r = await app.downloadFolder(m.content)
@@ -928,7 +957,8 @@ async function onOpenFileLocation(): Promise<void> {
     flashToast('未找到本地文件，请先下载')
     return
   }
-  await window.pantry.openFileLocation(path)
+  const loc = await window.pantry.openFileLocation(path)
+  if (!loc.ok) flashToast(loc.error || '无法打开所在目录')
 }
 
 /** 复制文本消息内容（表情消息同为 kind='text'，内容是 emoji 字符，一并覆盖） */
@@ -1070,7 +1100,8 @@ function folderNameOf(content: string): string {
 
 /** 点击文件夹卡片：命中缓存直接打开目录；未下载则先下载再打开所在目录 */
 async function onOpenFolder(m: ServerChatMessage): Promise<void> {
-  let dir = app.localCache[m.id]?.path
+  const cached = await app.resolveValidCache(m.id)
+  let dir = cached?.path
   if (!dir) {
     const r = await app.downloadFolder(m.content)
     if (r.ok && r.destDir) {
@@ -1081,7 +1112,8 @@ async function onOpenFolder(m: ServerChatMessage): Promise<void> {
       return
     }
   }
-  await window.pantry.openFileLocation(dir)
+  const loc = await window.pantry.openFileLocation(dir)
+  if (!loc.ok) flashToast(loc.error || '无法打开所在目录')
 }
 
 // ─── 本地预览（自动下载） + 3D 模型预览 ───
@@ -1104,8 +1136,8 @@ function officePreviewKind(url: string): OfficePreviewKind | null {
 
 /** 取消息对应的本地绝对路径：优先自动下载缓存，其次按需下载（失败返回 null） */
 async function ensureLocalPath(m: { content: string; id: string }): Promise<string | null> {
-  const cached = app.localCache[m.id]?.path
-  if (cached) return cached
+  const cached = await app.resolveValidCache(m.id)
+  if (cached) return cached.path
   // 需用绝对 URL（相对 /files/... 传下载接口会报 Invalid URL）
   const url = server.absFileUrl(m.content)
   beginDownload(url, fileNameOf(m.content))
@@ -1237,6 +1269,8 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
 
       <!-- 消息列表 -->
       <div ref="msgListEl" class="chat-list" @click="closeMsgMenu" @scroll.passive="onListScroll">
+        <div v-if="app.historyLoadingMore" class="chat-earlier-tip">加载更早…</div>
+        <div v-else-if="app.historyNoMore && app.messages.length" class="chat-earlier-tip">没有更早的消息了</div>
         <div
           v-for="m in app.messages"
           :key="m.id"
@@ -1360,6 +1394,7 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
           </div>
         </div>
         <div class="chat-toolbar">
+          <button class="chat-tool" title="历史消息" @click="showHistory = true"><i class="far fa-clock"></i></button>
           <button class="chat-tool" title="表情" @click="showEmoji = !showEmoji"><i class="far fa-smile"></i></button>
           <button class="chat-tool" title="发送图片" @click="onPickImage"><i class="far fa-image"></i></button>
           <button class="chat-tool" title="发送视频" @click="onPickVideo"><i class="far fa-file-video"></i></button>
@@ -1507,6 +1542,9 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
 
     <!-- 群设置 -->
     <GroupSettings v-if="app.groupSettingsOpen" />
+
+    <!-- 历史消息面板 -->
+    <HistoryPanel v-if="showHistory" @close="showHistory = false" />
 
     <!-- 撤回消息确认 -->
     <div v-if="recallConfirmId" class="recall-mask" @click.self="recallConfirmId = null">
@@ -1978,6 +2016,12 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
   font-size: 13px;
   padding: 20px 0;
 }
+.chat-earlier-tip {
+  text-align: center;
+  color: var(--dt-text-4);
+  font-size: 12px;
+  padding: 8px 0;
+}
 
 /* 输入区 */
 .chat-input-wrap {
@@ -2181,7 +2225,8 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
   overflow: hidden;
 }
 .members-modal {
-  width: 360px;
+  width: min(560px, 90vw);
+  height: min(72vh, 600px);
 }
 .modal-head {
   display: flex;
@@ -2191,6 +2236,7 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
   font-size: 15px;
   font-weight: 600;
   border-bottom: 1px solid var(--dt-border-light);
+  flex-shrink: 0;
 }
 .modal-x {
   width: 28px;
@@ -2207,7 +2253,8 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
   padding: 12px 16px;
 }
 .members-body {
-  max-height: 420px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 .member-row {
@@ -2221,10 +2268,12 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
   background: var(--dt-hover);
 }
 .recipient-modal {
-  width: 360px;
+  width: min(520px, 90vw);
+  height: min(70vh, 560px);
 }
 .recipient-body {
-  max-height: 420px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;

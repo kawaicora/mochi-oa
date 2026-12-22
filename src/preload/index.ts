@@ -204,7 +204,9 @@ const api = {
     safeInvoke(IpcChannels.serverReadFileBytes, filePath),
   appSaveRecording: (name: string, base64: string): Promise<{ ok: boolean; path?: string; error?: string }> =>
     safeInvoke(IpcChannels.appSaveRecording, { name, base64 }),
-  openFileLocation: (path: string): Promise<void> => safeInvoke(IpcChannels.appOpenFileLocation, path),
+  openFileLocation: (path: string): Promise<{ ok: boolean; error?: string }> => safeInvoke(IpcChannels.appOpenFileLocation, path),
+  /** 校验本地路径是否仍存在（文件被移动/删除后缓存条目失效，应回退重新下载） */
+  pathExists: (path: string): Promise<{ exists: boolean; isDir: boolean }> => safeInvoke(IpcChannels.appPathExists, path),
   /** 用系统默认程序打开本地文件（不可内嵌预览的文件走这里，等同双击文件） */
   openPath: (path: string): Promise<{ ok: boolean; error?: string }> => safeInvoke(IpcChannels.appOpenPath, path),
   // 登录会话（多端）/ 账号安全

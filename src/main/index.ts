@@ -1,6 +1,6 @@
 import { app, BrowserWindow, desktopCapturer, dialog, ipcMain, net, protocol, screen, session, shell, webContents } from 'electron'
 import { existsSync, mkdirSync, appendFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, normalize } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { registerServerIpcHandlers } from './server-ipc'
 import { registerPermissionHandlers } from './permissions'
@@ -251,7 +251,8 @@ app.whenReady().then(() => {
       const u = new URL(request.url)
       let p = u.pathname
       if (p.startsWith('/')) p = p.slice(1)
-      const path = decodeURIComponent(p)
+      // normalize 统一三端分隔符：Windows 还原盘符反斜杠，Linux/macOS 保留 '/' 绝对路径。
+      const path = normalize(decodeURIComponent(p))
       console.log('[app-file] path =', path, 'exists =', require('node:fs').existsSync(path))
       callback({ path })
     } catch (e) {

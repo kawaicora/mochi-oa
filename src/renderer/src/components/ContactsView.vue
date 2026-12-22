@@ -684,7 +684,7 @@ async function removeFriendCtx(_e: MouseEvent, f: FriendItem): Promise<void> {
   z-index: 100;
 }
 .modal {
-  width: 380px;
+  width: min(480px, 88vw);
   background: #fff;
   border-radius: 8px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);

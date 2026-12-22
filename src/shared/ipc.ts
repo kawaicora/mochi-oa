@@ -391,6 +391,8 @@ export const IpcChannels = {
    * Windows/macOS/Linux 通用；没有关联程序时由系统自己弹「选择打开方式」，与双击文件一致。
    */
   appOpenPath: 'app:openPath',
+  /** 校验本地路径是否仍存在（文件被用户移动/删除后缓存条目应失效回退重下） */
+  appPathExists: 'app:pathExists',
   /** 写系统剪贴板（消息右键「复制」用）：走主进程 Electron clipboard，不依赖页面是否聚焦/安全上下文 */
   appClipboardWriteText: 'app:clipboardWriteText',
   /** 把本地图片文件写进系统剪贴板（右键图片消息「复制图片」） */

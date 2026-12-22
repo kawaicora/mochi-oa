@@ -575,11 +575,13 @@ const deptGroups = computed(() => (props.deptId == null ? [] : app.groups.filter
         <div class="t-head">转让「{{ app.activeCompany?.name }}」给
           <button class="t-close" @click="companyTransferPick = false"><i class="fas fa-times"></i></button>
         </div>
-        <div v-for="u in app.members.filter((x) => x.userId !== myId)" :key="u.userId" class="t-item" @click="doTransferCompany(u)">
-          <UserAvatar :nick="u.nick || u.username" :avatar="u.avatar" :size="30" />
-          <span>{{ u.nick || u.username }}</span>
+        <div class="t-list">
+          <div v-for="u in app.members.filter((x) => x.userId !== myId)" :key="u.userId" class="t-item" @click="doTransferCompany(u)">
+            <UserAvatar :nick="u.nick || u.username" :avatar="u.avatar" :size="30" />
+            <span>{{ u.nick || u.username }}</span>
+          </div>
+          <div v-if="!app.members.filter((x) => x.userId !== myId).length" class="t-empty">没有可转让的成员</div>
         </div>
-        <div v-if="!app.members.filter((x) => x.userId !== myId).length" class="t-empty">没有可转让的成员</div>
       </div>
     </div>
 
@@ -890,8 +892,9 @@ const deptGroups = computed(() => (props.deptId == null ? [] : app.groups.filter
 .prompt-toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: rgba(0, 0, 0, 0.75); color: #fff; font-size: 13px; padding: 8px 16px; border-radius: 6px; z-index: 200; }
 .company-code-toggle.danger:hover { color: var(--dt-danger, #e34d59); border-color: var(--dt-danger, #e34d59); }
 .t-mask { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4); display: flex; align-items: center; justify-content: center; z-index: 220; }
-.t-card { width: 300px; max-height: 60vh; display: flex; flex-direction: column; background: #fff; border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); overflow: hidden; }
-.t-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--dt-border-light, #eee); font-weight: 600; font-size: 14px; }
+.t-card { width: min(420px, 84vw); max-height: 60vh; display: flex; flex-direction: column; background: #fff; border-radius: 10px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); overflow: hidden; }
+.t-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--dt-border-light, #eee); font-weight: 600; font-size: 14px; flex-shrink: 0; }
+.t-list { flex: 1; min-height: 0; overflow-y: auto; }
 .t-close { border: none; background: none; font-size: 15px; color: #999; cursor: pointer; }
 .t-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: pointer; font-size: 13px; }
 .t-item:hover { background: #e6f4ff; }
@@ -899,7 +902,7 @@ const deptGroups = computed(() => (props.deptId == null ? [] : app.groups.filter
 
 /* 快捷操作弹窗 */
 .qa-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: flex; align-items: center; justify-content: center; z-index: 250; }
-.qa-box { width: 520px; max-height: 70vh; display: flex; flex-direction: column; background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.18); overflow: hidden; }
+.qa-box { width: min(560px, 90vw); max-height: 70vh; display: flex; flex-direction: column; background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.18); overflow: hidden; }
 .qa-tabs { display: flex; border-bottom: 1px solid var(--dt-border-light); flex-shrink: 0; overflow-x: auto; }
 .qa-tab { flex: 1 0 auto; padding: 12px 10px; text-align: center; font-size: 13px; color: var(--dt-text-3); cursor: pointer; border-bottom: 2px solid transparent; transition: all .15s; white-space: nowrap; }
 .qa-tab:hover { color: var(--dt-text); }

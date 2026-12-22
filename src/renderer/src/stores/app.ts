@@ -119,6 +119,12 @@ export const useAppStore = defineStore('app', () => {
   const conversations = ref<ConversationItem[]>([])
   const selected = ref<SelectedChat | null>(null)
   const messages = ref<ServerChatMessage[]>([])
+  /** 向上流式加载更早消息的分页游标：当前最早一条的 ts；0 表示尚未初始化 */
+  const historyBeforeTs = ref(0)
+  /** 更早消息是否已加载完 */
+  const historyNoMore = ref(false)
+  /** 是否正在加载更早消息（防重入） */
+  const historyLoadingMore = ref(false)
   const onlineMap = ref<Record<number, boolean>>({})
   const localCache = ref<Record<string, { fileUrl: string; path: string }>>({})
   /** 通知点击后需要滚动定位并高亮的消息 id；ChatWindow 消费后置空 */
@@ -166,6 +172,23 @@ export const useAppStore = defineStore('app', () => {
     if (had) delete localCache.value[msg.id]
     console.log(`[cache] 回退清除 msg=${msg.id} hadCache=${had} -> 标记失败`)
     failedLocalCache.value.add(msg.id)
+  }
+  /**
+   * 校验缓存路径在磁盘上是否仍存在。文档/文件夹是用户可移动的特殊路径，
+   * 被移走或删除后不能再按旧路径（默认下载目录）臆造本地副本：校验失败即清缓存，
+   * 由调用方回退到服务端重新下载。
+   */
+  async function resolveValidCache(id: string): Promise<{ fileUrl: string; path: string } | null> {
+    const c = localCache.value[id]
+    if (!c || !c.path) return null
+    try {
+      const r = await window.pantry.pathExists(c.path)
+      if (r.exists) return c
+    } catch (e) {
+      console.log(`[cache] 路径校验异常 id=${id} ${e instanceof Error ? e.message : String(e)}`)
+    }
+    delete localCache.value[id]
+    return null
   }
   function ensureLocalForAll(list: ServerChatMessage[]): void {
     for (const m of list) void ensureLocalPreview(m)
@@ -1247,15 +1270,60 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  async function loadGroupHistory(groupId: number): Promise<void> {
-    const ack = await window.pantry.serverChatHistory(groupId, undefined, 80)
-    messages.value = (d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? []).slice().reverse()
+  const HISTORY_PAGE = 80
+
+  /** 切换会话时重置向上分页状态 */
+  function resetHistoryPaging(): void {
+    historyBeforeTs.value = 0
+    historyNoMore.value = false
+    historyLoadingMore.value = false
+  }
+
+  /** 首批历史：最新在前的接口结果转成时间正序，初始化分页游标 */
+  function applyFirstHistory(list: ServerChatMessage[]): void {
+    const arr = list.slice().reverse()
+    messages.value = arr
     ensureLocalForAll(messages.value)
+    historyBeforeTs.value = arr.length ? arr[0].ts : 0
+    historyNoMore.value = arr.length < HISTORY_PAGE
+  }
+
+  async function loadGroupHistory(groupId: number): Promise<void> {
+    resetHistoryPaging()
+    const ack = await window.pantry.serverChatHistory(groupId, undefined, HISTORY_PAGE)
+    applyFirstHistory(d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? [])
   }
   async function loadDmHistory(withUserId: number): Promise<void> {
-    const ack = await window.pantry.serverDmHistory(withUserId, undefined, 80)
-    messages.value = (d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? []).slice().reverse()
-    ensureLocalForAll(messages.value)
+    resetHistoryPaging()
+    const ack = await window.pantry.serverDmHistory(withUserId, undefined, HISTORY_PAGE)
+    applyFirstHistory(d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? [])
+  }
+
+  /** 向上加载更早一批，前置到列表头部；返回本次新插入条数（供组件做滚动位置补偿） */
+  async function loadEarlierHistory(): Promise<number> {
+    const s = selected.value
+    if (!s || historyLoadingMore.value || historyNoMore.value || !historyBeforeTs.value) return 0
+    historyLoadingMore.value = true
+    try {
+      const ack = s.kind === 'group'
+        ? await window.pantry.serverChatHistory(s.groupId ?? 0, historyBeforeTs.value, HISTORY_PAGE)
+        : await window.pantry.serverDmHistory(s.dmUserId ?? 0, historyBeforeTs.value, HISTORY_PAGE)
+      const list = d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? []
+      if (!list.length) {
+        historyNoMore.value = true
+        return 0
+      }
+      const arr = list.slice().reverse()
+      const seen = new Set(messages.value.map((m) => m.id))
+      const prepend = arr.filter((m) => !seen.has(m.id))
+      messages.value = [...prepend, ...messages.value]
+      ensureLocalForAll(prepend)
+      historyBeforeTs.value = messages.value.length ? messages.value[0].ts : 0
+      if (list.length < HISTORY_PAGE) historyNoMore.value = true
+      return prepend.length
+    } finally {
+      historyLoadingMore.value = false
+    }
   }
   function appendLocal(kind: MessageKind, content: string, id?: string): void {
     const s = selected.value
@@ -1565,10 +1633,14 @@ export const useAppStore = defineStore('app', () => {
     pendingUploads,
     localCache,
     focusMessageId,
+    historyBeforeTs,
+    historyNoMore,
+    historyLoadingMore,
     unreadTotal,
     ensureLocalPreview,
     localPreviewUrl,
     fallbackPreview,
+    resolveValidCache,
     failUpload,
     bootstrap,
     refreshCompanies,
@@ -1666,6 +1738,7 @@ export const useAppStore = defineStore('app', () => {
     resolvePanelTarget,
     loadGroupHistory,
     loadDmHistory,
+    loadEarlierHistory,
     sendText,
     sendFile,
     sendFolder,
