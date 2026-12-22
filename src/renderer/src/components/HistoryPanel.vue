@@ -23,7 +23,7 @@ const server = useServerStore()
 const PAGE_SIZE = 50
 
 const messages = ref<ServerChatMessage[]>([])
-const beforeTs = ref(0)
+const beforeId = ref(0)
 const loading = ref(false)
 const loadingMore = ref(false)
 const noMore = ref(false)
@@ -121,7 +121,7 @@ async function loadFirst(): Promise<void> {
     const seen = new Set(messages.value.map((m) => m.id))
     messages.value = arr.filter((m) => !seen.has(m.id))
     for (const m of messages.value) void app.ensureLocalPreview(m)
-    beforeTs.value = messages.value.length ? messages.value[0].ts : 0
+    beforeId.value = messages.value.length ? Number(messages.value[0].id) : 0
     noMore.value = arr.length < PAGE_SIZE
     await nextTick()
     const el = listEl.value
@@ -133,12 +133,12 @@ async function loadFirst(): Promise<void> {
 
 /** 向上流式加载更早一批，前置到列表头部，并保持当前可视位置不跳动 */
 async function loadMore(): Promise<void> {
-  if (loadingMore.value || noMore.value || !beforeTs.value || keyword.value.trim()) return
+  if (loadingMore.value || noMore.value || !beforeId.value || keyword.value.trim()) return
   const el = listEl.value
   const oldHeight = el?.scrollHeight ?? 0
   loadingMore.value = true
   try {
-    const list = await fetchBatch(beforeTs.value)
+    const list = await fetchBatch(beforeId.value)
     if (!list.length) {
       noMore.value = true
       return
@@ -148,7 +148,7 @@ async function loadMore(): Promise<void> {
     const prepend = arr.filter((m) => !seen.has(m.id))
     messages.value = [...prepend, ...messages.value]
     for (const m of prepend) void app.ensureLocalPreview(m)
-    beforeTs.value = messages.value.length ? messages.value[0].ts : 0
+    beforeId.value = messages.value.length ? Number(messages.value[0].id) : 0
     if (list.length < PAGE_SIZE) noMore.value = true
     await nextTick()
     if (el) el.scrollTop = el.scrollHeight - oldHeight

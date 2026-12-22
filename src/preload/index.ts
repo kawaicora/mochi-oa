@@ -290,18 +290,29 @@ const api = {
     safeInvoke(IpcChannels.serverConversationPin, conversationId, pinned),
   serverConversationRead: (conversationId: number, lastMessageId?: number | null): Promise<Ack> =>
     safeInvoke(IpcChannels.serverConversationRead, conversationId, lastMessageId && lastMessageId > 0 ? lastMessageId : null),
-  serverChatHistory: (groupId: number, beforeTs?: number, limit?: number): Promise<Ack> =>
-    safeInvoke(IpcChannels.serverChatHistory, groupId, beforeTs ?? null, limit ?? null),
-  serverChatSend: (groupId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card', mentions?: number[], mentionAll?: boolean): Promise<Ack> =>
-    safeInvoke(IpcChannels.serverChatSend, groupId, content, kind ?? null, mentions ?? null, mentionAll === true),
-  serverDmHistory: (withUserId: number, beforeTs?: number, limit?: number): Promise<Ack> =>
-    safeInvoke(IpcChannels.serverDmHistory, withUserId, beforeTs ?? null, limit ?? null),
-  serverDmSend: (toUserId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card'): Promise<Ack> =>
-    safeInvoke(IpcChannels.serverDmSend, toUserId, content, kind ?? null),
+  serverChatHistory: (groupId: number, beforeId?: number, limit?: number): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverChatHistory, groupId, beforeId ?? null, limit ?? null),
+  serverChatSend: (groupId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card', mentions?: number[], mentionAll?: boolean, emojiKey?: string, emojiPacketId?: string): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverChatSend, groupId, content, kind ?? null, mentions ?? null, mentionAll === true, emojiKey ?? null, emojiPacketId ?? null),
+  serverDmHistory: (withUserId: number, beforeId?: number, limit?: number): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverDmHistory, withUserId, beforeId ?? null, limit ?? null),
+  serverDmSend: (toUserId: number, content: string, kind?: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card', emojiKey?: string, emojiPacketId?: string): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverDmSend, toUserId, content, kind ?? null, emojiKey ?? null, emojiPacketId ?? null),
   serverMessageDelete: (conversationId: number, messageId: string, content?: string): Promise<Ack> =>
     safeInvoke(IpcChannels.serverMessageDelete, conversationId, messageId, content ?? ''),
   serverMessageHardDelete: (conversationId: number, messageId: string): Promise<Ack> =>
     safeInvoke(IpcChannels.serverMessageHardDelete, conversationId, messageId),
+
+  // 自定义表情
+  serverEmojiList: (): Promise<Ack> => safeInvoke(IpcChannels.serverEmojiList),
+  serverEmojiFavorite: (payload: { url?: string; fileId?: string }): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverEmojiFavorite, payload),
+  serverEmojiPackage: (zipPath: string): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverEmojiPackage, zipPath),
+  serverEmojiDelete: (emojiId: number): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverEmojiDelete, emojiId),
+  serverEmojiPacketDelete: (packetId: string): Promise<Ack> =>
+    safeInvoke(IpcChannels.serverEmojiPacketDelete, packetId),
 
   // 好友
   serverListFriends: (): Promise<Ack> => safeInvoke(IpcChannels.serverFriends),

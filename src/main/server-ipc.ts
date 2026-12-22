@@ -533,17 +533,17 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverConversationRead, (_e, conversationId, lastMessageId) =>
     serverClient.markConversationRead(Number(conversationId) || 0, lastMessageId ? Number(lastMessageId) : null)
   )
-  ipcMain.handle(IpcChannels.serverChatHistory, (_e, groupId, beforeTs, limit) =>
-    serverClient.groupHistory(Number(groupId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
+  ipcMain.handle(IpcChannels.serverChatHistory, (_e, groupId, beforeId, limit) =>
+    serverClient.groupHistory(Number(groupId) || 0, typeof beforeId === 'number' ? beforeId : undefined, typeof limit === 'number' ? limit : undefined)
   )
-  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind, mentions, mentionAll) =>
-    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind), Array.isArray(mentions) ? mentions : undefined, mentionAll === true)
+  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind, mentions, mentionAll, emojiKey, emojiPacketId) =>
+    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind), Array.isArray(mentions) ? mentions : undefined, mentionAll === true, typeof emojiKey === 'string' ? emojiKey : undefined, typeof emojiPacketId === 'string' ? emojiPacketId : undefined)
   )
-  ipcMain.handle(IpcChannels.serverDmHistory, (_e, withUserId, beforeTs, limit) =>
-    serverClient.dmHistory(Number(withUserId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
+  ipcMain.handle(IpcChannels.serverDmHistory, (_e, withUserId, beforeId, limit) =>
+    serverClient.dmHistory(Number(withUserId) || 0, typeof beforeId === 'number' ? beforeId : undefined, typeof limit === 'number' ? limit : undefined)
   )
-  ipcMain.handle(IpcChannels.serverDmSend, (_e, toUserId, content, kind) =>
-    serverClient.sendDmMessage(Number(toUserId) || 0, String(content), normalizeSendKind(kind))
+  ipcMain.handle(IpcChannels.serverDmSend, (_e, toUserId, content, kind, emojiKey, emojiPacketId) =>
+    serverClient.sendDmMessage(Number(toUserId) || 0, String(content), normalizeSendKind(kind), typeof emojiKey === 'string' ? emojiKey : undefined, typeof emojiPacketId === 'string' ? emojiPacketId : undefined)
   )
   ipcMain.handle(IpcChannels.serverMessageDelete, (_e, conversationId, messageId, content) =>
     serverClient.deleteMessage(Number(conversationId) || 0, String(messageId), String(content ?? ''))
@@ -551,7 +551,16 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverMessageHardDelete, (_e, conversationId, messageId) =>
     serverClient.hardDeleteMessage(Number(conversationId) || 0, String(messageId))
   )
-  
+
+  // 自定义表情
+  ipcMain.handle(IpcChannels.serverEmojiList, () => serverClient.listEmojiPackets())
+  ipcMain.handle(IpcChannels.serverEmojiFavorite, (_e, payload) =>
+    serverClient.favoriteEmoji({ url: payload?.url, fileId: payload?.fileId })
+  )
+  ipcMain.handle(IpcChannels.serverEmojiPackage, (_e, zipPath) => serverClient.uploadEmojiPackage(String(zipPath)))
+  ipcMain.handle(IpcChannels.serverEmojiDelete, (_e, emojiId) => serverClient.deleteEmoji(Number(emojiId) || 0))
+  ipcMain.handle(IpcChannels.serverEmojiPacketDelete, (_e, packetId) => serverClient.deleteEmojiPacket(String(packetId)))
+
   // 好友
   ipcMain.handle(IpcChannels.serverFriends, () => serverClient.listFriends())
   ipcMain.handle(IpcChannels.serverHolidays, (_e, year) => serverClient.listHolidays(year ? Number(year) : undefined))

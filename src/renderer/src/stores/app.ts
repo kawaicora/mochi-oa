@@ -20,7 +20,9 @@ import type {
   FriendItem,
   OrgMember,
   ServerChatMessage,
-  MessageKind
+  MessageKind,
+  EmojiItem,
+  EmojiPacket
 } from '../../../shared/server-types'
 import type { NotifTarget } from '../../../shared/ipc'
 import {
@@ -119,8 +121,10 @@ export const useAppStore = defineStore('app', () => {
   const conversations = ref<ConversationItem[]>([])
   const selected = ref<SelectedChat | null>(null)
   const messages = ref<ServerChatMessage[]>([])
-  /** 向上流式加载更早消息的分页游标：当前最早一条的 ts；0 表示尚未初始化 */
-  const historyBeforeTs = ref(0)
+  /** 当前用户可用的表情包（收藏包 + 已安装 zip 包） */
+  const emojiPackets = ref<EmojiPacket[]>([])
+  /** 向上流式加载更早消息的分页游标：当前最早一条的自增 id；0 表示尚未初始化 */
+  const historyBeforeId = ref(0)
   /** 更早消息是否已加载完 */
   const historyNoMore = ref(false)
   /** 是否正在加载更早消息（防重入） */
@@ -1274,7 +1278,7 @@ export const useAppStore = defineStore('app', () => {
 
   /** 切换会话时重置向上分页状态 */
   function resetHistoryPaging(): void {
-    historyBeforeTs.value = 0
+    historyBeforeId.value = 0
     historyNoMore.value = false
     historyLoadingMore.value = false
   }
@@ -1284,7 +1288,7 @@ export const useAppStore = defineStore('app', () => {
     const arr = list.slice().reverse()
     messages.value = arr
     ensureLocalForAll(messages.value)
-    historyBeforeTs.value = arr.length ? arr[0].ts : 0
+    historyBeforeId.value = arr.length ? Number(arr[0].id) : 0
     historyNoMore.value = arr.length < HISTORY_PAGE
   }
 
@@ -1302,12 +1306,12 @@ export const useAppStore = defineStore('app', () => {
   /** 向上加载更早一批，前置到列表头部；返回本次新插入条数（供组件做滚动位置补偿） */
   async function loadEarlierHistory(): Promise<number> {
     const s = selected.value
-    if (!s || historyLoadingMore.value || historyNoMore.value || !historyBeforeTs.value) return 0
+    if (!s || historyLoadingMore.value || historyNoMore.value || !historyBeforeId.value) return 0
     historyLoadingMore.value = true
     try {
       const ack = s.kind === 'group'
-        ? await window.pantry.serverChatHistory(s.groupId ?? 0, historyBeforeTs.value, HISTORY_PAGE)
-        : await window.pantry.serverDmHistory(s.dmUserId ?? 0, historyBeforeTs.value, HISTORY_PAGE)
+        ? await window.pantry.serverChatHistory(s.groupId ?? 0, historyBeforeId.value, HISTORY_PAGE)
+        : await window.pantry.serverDmHistory(s.dmUserId ?? 0, historyBeforeId.value, HISTORY_PAGE)
       const list = d<{ messages: ServerChatMessage[] }>(ack)?.messages ?? []
       if (!list.length) {
         historyNoMore.value = true
@@ -1318,14 +1322,14 @@ export const useAppStore = defineStore('app', () => {
       const prepend = arr.filter((m) => !seen.has(m.id))
       messages.value = [...prepend, ...messages.value]
       ensureLocalForAll(prepend)
-      historyBeforeTs.value = messages.value.length ? messages.value[0].ts : 0
+      historyBeforeId.value = messages.value.length ? Number(messages.value[0].id) : 0
       if (list.length < HISTORY_PAGE) historyNoMore.value = true
       return prepend.length
     } finally {
       historyLoadingMore.value = false
     }
   }
-  function appendLocal(kind: MessageKind, content: string, id?: string): void {
+  function appendLocal(kind: MessageKind, content: string, id?: string, emojiKey?: string, emojiPacketId?: string): void {
     const s = selected.value
     if (!s) return
     const msgId = id ?? `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -1338,6 +1342,8 @@ export const useAppStore = defineStore('app', () => {
       nick: server.state.username ?? '',
       kind,
       content,
+      emojiKey,
+      emojiPacketId,
       ts: Date.now()
     })
   }
@@ -1407,6 +1413,77 @@ export const useAppStore = defineStore('app', () => {
     failUpload(clientId, ack?.error || '发送消息失败')
     return false
   }
+
+  /** 拉取当前用户表情包（收藏包 + 已安装 zip 包）。 */
+  async function loadEmojiPackets(): Promise<void> {
+    const ack = await window.pantry.serverEmojiList()
+    if (ack.ok) {
+      const data = ack.data as { packets?: EmojiPacket[] } | undefined
+      emojiPackets.value = data?.packets ?? []
+    } else {
+      emojiPackets.value = []
+    }
+  }
+
+  /** 发送一张自定义表情（以图片消息承载，带表情 key/包 id 引用）。 */
+  async function sendEmoji(item: EmojiItem, packetId: string): Promise<boolean> {
+    const s = selected.value
+    if (!s || !item.url) return false
+    const ack =
+      s.kind === 'group' && s.groupId
+        ? await window.pantry.serverChatSend(s.groupId, item.url, 'image', undefined, undefined, item.key, packetId)
+        : s.dmUserId
+          ? await window.pantry.serverDmSend(s.dmUserId, item.url, 'image', item.key, packetId)
+          : null
+    if (ack && ack.ok) {
+      appendLocal('image', item.url, (ack.data as { id?: string } | undefined)?.id, item.key, packetId)
+      return true
+    }
+    return false
+  }
+
+  /** 把聊天里的一张图片收藏到个人表情包。 */
+  async function favoriteFromMessage(msg: ServerChatMessage): Promise<{ ok: boolean; duplicated?: boolean }> {
+    const ack = await window.pantry.serverEmojiFavorite({ url: msg.content, fileId: msg.fileId })
+    if (ack.ok) {
+      await loadEmojiPackets()
+      const data = ack.data as { duplicated?: boolean } | undefined
+      return { ok: true, duplicated: !!data?.duplicated }
+    }
+    return { ok: false }
+  }
+
+  /** 删除单条收藏/包内表情（仅本人）。 */
+  async function removeEmojiItem(emojiId: number): Promise<boolean> {
+    const ack = await window.pantry.serverEmojiDelete(emojiId)
+    if (ack.ok) {
+      await loadEmojiPackets()
+      return true
+    }
+    return false
+  }
+
+  /** 卸载整包（仅本人）。 */
+  async function removeEmojiPacket(packetId: string): Promise<boolean> {
+    const ack = await window.pantry.serverEmojiPacketDelete(packetId)
+    if (ack.ok) {
+      await loadEmojiPackets()
+      return true
+    }
+    return false
+  }
+
+  /** 上传 zip 表情包安装；checksum 命中由服务端跳过并返回已有包。 */
+  async function installEmojiPackage(zipPath: string): Promise<{ ok: boolean; duplicated?: boolean; error?: string }> {
+    const ack = await window.pantry.serverEmojiPackage(zipPath)
+    if (ack.ok) {
+      await loadEmojiPackets()
+      const data = ack.data as { duplicated?: boolean } | undefined
+      return { ok: true, duplicated: !!data?.duplicated }
+    }
+    return { ok: false, error: ack.error || '安装失败' }
+  }
+
   async function uploadOnly(filePath: string, relativePath: string, clientId: string): Promise<{ ok: boolean; url?: string; error?: string }> {
     try {
       const up = await window.pantry.serverUploadChunked(filePath, clientId, activeCompanyId.value, relativePath)
@@ -1633,7 +1710,7 @@ export const useAppStore = defineStore('app', () => {
     pendingUploads,
     localCache,
     focusMessageId,
-    historyBeforeTs,
+    historyBeforeId,
     historyNoMore,
     historyLoadingMore,
     unreadTotal,
@@ -1742,6 +1819,13 @@ export const useAppStore = defineStore('app', () => {
     sendText,
     sendFile,
     sendFolder,
+    emojiPackets,
+    loadEmojiPackets,
+    sendEmoji,
+    favoriteFromMessage,
+    removeEmojiItem,
+    removeEmojiPacket,
+    installEmojiPackage,
     downloadFolder,
     togglePin,
     markRead,

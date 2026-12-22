@@ -276,6 +276,10 @@ export interface ServerChatMessage {
   kind: MessageKind
   content: string
   fileId?: string
+  /** 自定义表情 key；非表情消息缺省 */
+  emojiKey?: string
+  /** 所属表情包 id；非表情消息缺省 */
+  emojiPacketId?: string
   ts: number
   /** 被 @ 的用户 id 列表 */
   mentions?: number[]
@@ -549,5 +553,24 @@ export interface MainMailInput {
   secure?: boolean
   user?: string
   password: string
+}
+
+/** 单个自定义表情 */
+export interface EmojiItem {
+  id: number
+  key: string
+  filename: string
+  url: string
+  mime: string
+  size: number
+}
+
+/** 表情包（收藏包或 zip 表情包） */
+export interface EmojiPacket {
+  packetId: string
+  packetName: string
+  /** favorite=单张收藏 package=zip 表情包 */
+  source: 'favorite' | 'package' | string
+  emojis: EmojiItem[]
 }
 

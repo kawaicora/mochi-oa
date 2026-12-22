@@ -10,7 +10,7 @@ import MsgVideo from './MsgVideo.vue'
 import MsgAudio from './MsgAudio.vue'
 import HistoryPanel from './HistoryPanel.vue'
 import UserAvatar from './UserAvatar.vue'
-import type { ServerChatMessage, ConversationItem, ServerGroupMember } from '@shared/server-types'
+import type { ServerChatMessage, ConversationItem, ServerGroupMember, EmojiItem, EmojiPacket } from '@shared/server-types'
 import { convKey, type NotifyScope } from '../utils/notify-manager'
 import { isNearBottom, readPositionToReport, mergeReadPosition } from '../utils/read-receipt'
 import { fileNameOf } from '../utils/file-transfer'
@@ -33,6 +33,17 @@ const showMembers = ref(false)
 const showMsgMenu = ref<{ id: string; x: number; y: number } | null>(null)
 const showEmoji = ref(false)
 const showHistory = ref(false)
+/** 表情面板当前分组标签：unicode 为系统表情，其余为包 packetId */
+const activeEmojiTab = ref('unicode')
+const currentTabPack = computed<EmojiPacket | null>(() => {
+  if (activeEmojiTab.value === 'unicode') return null
+  return app.emojiPackets.find((p) => p.packetId === activeEmojiTab.value) ?? null
+})
+watch(() => app.emojiPackets.map((p) => p.packetId), (ids) => {
+  if (activeEmojiTab.value !== 'unicode' && !ids.includes(activeEmojiTab.value)) {
+    activeEmojiTab.value = 'unicode'
+  }
+})
 const dlToast = ref('')
 let dlToastTimer: ReturnType<typeof setTimeout> | undefined
 function flashToast(msg: string): void {
@@ -83,6 +94,7 @@ onBeforeUnmount(() => { offDownloadProgress() })
 onMounted(() => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   ensureReadObserver()
+  void app.loadEmojiPackets()
 })
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -789,6 +801,44 @@ function insertEmoji(e: string): void {
   showEmoji.value = false
 }
 
+/** 自定义表情消息（图片承载 + 表情 key/包引用） */
+function isEmojiMsg(m: ServerChatMessage): boolean {
+  return m.kind === 'image' && !!m.emojiPacketId
+}
+
+/** 把右键选中的聊天图片收藏到个人表情包 */
+async function onFavoriteEmoji(): Promise<void> {
+  const m = menuMsg.value
+  closeMsgMenu()
+  if (!m) return
+  const res = await app.favoriteFromMessage(m)
+  if (res.ok) {
+    activeEmojiTab.value = `emoji_${server.state.userId}`
+    flashToast(res.duplicated ? '已添加过该表情' : '已添加到表情')
+  } else {
+    flashToast('收藏失败')
+  }
+}
+
+/** 选择本地 zip 表情包安装到服务端 */
+async function onInstallPackage(): Promise<void> {
+  const path = await window.pantry.pickFile()
+  if (!path) return
+  const r = await app.installEmojiPackage(path)
+  flashToast(r.ok ? (r.duplicated ? '该表情包已存在，已跳过' : '表情包安装成功') : `安装失败：${r.error || '未知错误'}`)
+}
+
+/** 点击面板自定义表情 → 直接发送 */
+async function onSendEmoji(item: EmojiItem, packetId: string): Promise<void> {
+  await app.sendEmoji(item, packetId)
+  showEmoji.value = false
+}
+
+/** 面板内删除单条收藏/包内表情 */
+async function onRemoveEmojiItem(item: EmojiItem): Promise<void> {
+  await app.removeEmojiItem(item.id)
+}
+
 async function loadMembers(): Promise<void> {
   await fetchMembers()
   showMembers.value = true
@@ -1338,7 +1388,7 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
                 :server-url="server.settings.serverUrl"
                 @dblclick="previewMedia = { kind: 'video', m }"
               />
-              <img v-else-if="m.kind === 'image' && isImageUrl(m.content)" :src="app.localPreviewUrl(m)" class="msg-img" @error="app.fallbackPreview(m)" @click="previewMedia = { kind: 'image', m }" />
+              <img v-else-if="m.kind === 'image' && isImageUrl(m.content)" :src="app.localPreviewUrl(m)" :class="isEmojiMsg(m) ? 'msg-emoji' : 'msg-img'" @error="app.fallbackPreview(m)" @click="previewMedia = { kind: 'image', m }" />
               <!-- 音频：内联播放控件 -->
               <MsgAudio v-else-if="m.kind === 'audio'" :m="m" />
               <!-- 文件：3D 模型 / Office 文档（PDF、Word、Excel）显示预览按钮，否则普通文件链接 -->
@@ -1394,7 +1444,6 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
           </div>
         </div>
         <div class="chat-toolbar">
-          <button class="chat-tool" title="历史消息" @click="showHistory = true"><i class="far fa-clock"></i></button>
           <button class="chat-tool" title="表情" @click="showEmoji = !showEmoji"><i class="far fa-smile"></i></button>
           <button class="chat-tool" title="发送图片" @click="onPickImage"><i class="far fa-image"></i></button>
           <button class="chat-tool" title="发送视频" @click="onPickVideo"><i class="far fa-file-video"></i></button>
@@ -1402,9 +1451,32 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
           <button class="chat-tool" title="截屏发送" @click="onScreenshot"><i class="far fa-camera"></i></button>
           <button class="chat-tool" title="发送文件" @click="onPickFile"><i class="fas fa-paperclip"></i></button>
           <button class="chat-tool" title="发送文件夹" @click="onPickFolder"><i class="far fa-folder-open"></i></button>
+          <button class="chat-tool" title="历史消息" @click="showHistory = true"><i class="far fa-clock"></i></button>
         </div>
         <div v-if="showEmoji" class="emoji-panel">
-          <button v-for="e in emojiList" :key="e" class="emoji-item" @click="insertEmoji(e)">{{ e }}</button>
+          <div class="emoji-tabs">
+            <button class="emoji-tab" :class="{ active: activeEmojiTab === 'unicode' }" title="系统表情" @click="activeEmojiTab = 'unicode'">
+              <i class="far fa-smile"></i>
+            </button>
+            <button v-for="pkg in app.emojiPackets" :key="pkg.packetId" class="emoji-tab" :class="{ active: activeEmojiTab === pkg.packetId }" :title="pkg.packetName" @click="activeEmojiTab = pkg.packetId">
+              <i v-if="pkg.source === 'favorite'" class="far fa-heart"></i>
+              <i v-else class="fas fa-folder"></i>
+              <i v-if="pkg.source !== 'favorite'" class="emoji-tab-del" @click.stop="app.removeEmojiPacket(pkg.packetId)"><i class="fas fa-times"></i></i>
+            </button>
+            <button class="emoji-tab emoji-tab-install" title="安装 zip 表情包" @click="onInstallPackage"><i class="fas fa-plus"></i></button>
+          </div>
+          <div class="emoji-section">
+            <template v-if="activeEmojiTab === 'unicode'">
+              <button v-for="e in emojiList" :key="e" class="emoji-item" @click="insertEmoji(e)">{{ e }}</button>
+            </template>
+            <template v-else-if="currentTabPack">
+              <button v-for="item in currentTabPack.emojis" :key="item.id" class="emoji-img" :title="item.key" @click="onSendEmoji(item, currentTabPack.packetId)">
+                <img :src="server.absFileUrl(item.url)" :alt="item.key" />
+                <i class="emoji-img-del" @click.stop="onRemoveEmojiItem(item)"><i class="fas fa-times"></i></i>
+              </button>
+              <div v-if="!currentTabPack.emojis.length" class="emoji-empty">暂无收藏表情</div>
+            </template>
+          </div>
         </div>
         <!-- 待发送文件预览（截图/粘贴） -->
         <div v-if="pendingFiles.length" class="pending-list">
@@ -1493,6 +1565,7 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
       <button v-if="menuMsg && menuMsg.kind === 'text'" class="ctx-item" @click="onCopyText"><i class="far fa-copy"></i> 复制</button>
       <!-- 图片消息：把图片本身写进剪贴板（可直接粘贴到微信/Word 等） -->
       <button v-if="menuMsg && menuMsg.kind === 'image'" class="ctx-item" @click="onCopyImage"><i class="far fa-copy"></i> 复制图片</button>
+      <button v-if="menuMsg && menuMsg.kind === 'image'" class="ctx-item" @click="onFavoriteEmoji"><i class="far fa-heart"></i> 添加到表情</button>
       <button v-if="menuMsg && menuMsg.kind !== 'text' && !isCached(menuMsg)" class="ctx-item" @click="onDownload"><i class="fas fa-download"></i> 下载</button>
       <button v-if="menuMsg && menuMsg.kind !== 'text'" class="ctx-item" @click="onOpenFileLocation"><i class="far fa-folder-open"></i> 打开文件所在路径</button>
       <button v-if="menuMsg && menuMsg.kind !== 'text'" class="ctx-item" @click="openWithSystemApp(menuMsg)"><i class="fas fa-external-link-alt"></i> 以系统默认方式打开</button>
@@ -2116,16 +2189,17 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
 }
 .emoji-panel {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
   gap: 4px;
-  max-width: 320px;
+  max-width: 340px;
   padding: 8px;
   margin-bottom: 6px;
   background: #f7f8fa;
   border: 1px solid var(--dt-border-light);
   border-radius: 8px;
-  max-height: 180px;
-  overflow-y: auto;
+  height: 220px;
+  overflow: hidden;
 }
 .emoji-item {
   font-size: 20px;
@@ -2138,6 +2212,110 @@ async function openOfficePreview(m: { content: string; id: string }): Promise<vo
 }
 .emoji-item:hover {
   background: #eef1f5;
+}
+.emoji-section {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  align-content: flex-start;
+}
+.emoji-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  padding: 2px 0 8px;
+  border-bottom: 1px solid var(--dt-border-light);
+  margin-bottom: 8px;
+}
+.emoji-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  color: var(--dt-text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+.emoji-tab.active {
+  background: #eef1f5;
+  border-color: var(--dt-border-light);
+  color: var(--dt-primary);
+}
+.emoji-tab-del {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  font-size: 10px;
+  color: #999;
+  background: #f7f8fa;
+  border-radius: 50%;
+  line-height: 1;
+}
+.emoji-tab-del:hover {
+  color: var(--dt-danger, #d33);
+}
+.emoji-tab-install {
+  margin-left: auto;
+  border-style: dashed;
+  border-color: var(--dt-border-light);
+  color: var(--dt-primary);
+}
+.emoji-tab-install:hover {
+  background: #eef1f5;
+}
+.emoji-img {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 6px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.emoji-img img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.emoji-img-del {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 16px;
+  height: 16px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 9px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  border-bottom-left-radius: 6px;
+}
+.emoji-img:hover .emoji-img-del {
+  display: inline-flex;
+}
+.emoji-empty {
+  font-size: 12px;
+  color: #999;
+  padding: 8px 2px;
+}
+.msg-emoji {
+  max-width: 88px;
+  max-height: 88px;
+  border-radius: 8px;
+  cursor: pointer;
+  object-fit: contain;
 }
 /* @ 成员下拉 */
 .mention-pop {

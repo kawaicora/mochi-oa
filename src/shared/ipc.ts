@@ -101,6 +101,13 @@ export const IpcChannels = {
   serverMessageDelete: 'server:message:delete',
   serverMessageHardDelete: 'server:message:hardDelete',
 
+  // 自定义表情
+  serverEmojiList: 'server:emoji:list',
+  serverEmojiFavorite: 'server:emoji:favorite',
+  serverEmojiPackage: 'server:emoji:package',
+  serverEmojiDelete: 'server:emoji:delete',
+  serverEmojiPacketDelete: 'server:emoji:packet:delete',
+
   // 好友
   serverFriends: 'server:friends',
   serverFriendAdd: 'server:friend:add',

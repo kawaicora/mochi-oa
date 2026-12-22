@@ -14,7 +14,7 @@ import { getMachineId } from '../machine-id'
 import { decodeAndSanitizePath } from '../url-name'
 import { reportServerFailure } from '../server-config'
 import { constants, publicEncrypt, randomUUID } from 'node:crypto'
-import { writeFile, mkdir, stat, open } from 'node:fs/promises'
+import { writeFile, mkdir, stat, open, readFile } from 'node:fs/promises'
 import { join, basename, normalize, sep } from 'node:path'
 import type {
   Ack,
@@ -43,6 +43,8 @@ import type {
   RtcSfuInfo,
   RtcChatMessageEvent,
   ServerChatMessage,
+  EmojiItem,
+  EmojiPacket,
   ServerClientState,
   ServerConnState,
   ServerMessageDeleted,
@@ -191,6 +193,26 @@ function httpPost(url: string, headers: Record<string, string>, body: Buffer | s
       reject(e)
     })
     req.write(payload)
+    req.end()
+  })
+}
+
+function httpDelete(url: string): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    let u: URL
+    try {
+      u = new URL(url)
+    } catch (e) {
+      reject(e instanceof Error ? e : new Error('URL 不合法'))
+      return
+    }
+    const mod = u.protocol === 'https:' ? httpsRequest : httpRequest
+    const req = mod(u, { method: 'DELETE' }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c) => chunks.push(Buffer.from(c)))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', (e) => reject(e))
     req.end()
   })
 }
@@ -1099,24 +1121,24 @@ export class ServerClient extends EventEmitter {
 
   // ─── 消息 ───────────────────────────────────────────────
 
-  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', mentions?: number[], mentionAll?: boolean): Promise<Ack & { data?: { id: string } }> {
+  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', mentions?: number[], mentionAll?: boolean, emojiKey?: string, emojiPacketId?: string): Promise<Ack & { data?: { id: string } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content, mentions, mentionAll })
+    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content, mentions, mentionAll, emojiKey, emojiPacketId })
   }
 
-  async groupHistory(groupId: number, beforeTs?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
+  async groupHistory(groupId: number, beforeId?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'chat:history', { groupId, beforeTs, limit })
+    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'chat:history', { groupId, beforeId, limit })
   }
 
-  async sendDmMessage(toUserId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text'): Promise<Ack & { data?: { id: string } }> {
+  async sendDmMessage(toUserId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', emojiKey?: string, emojiPacketId?: string): Promise<Ack & { data?: { id: string } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ id: string }>(this.socket, 'dm:send', { toUserId, kind, content })
+    return emitWithAck<{ id: string }>(this.socket, 'dm:send', { toUserId, kind, content, emojiKey, emojiPacketId })
   }
 
-  async dmHistory(withUserId: number, beforeTs?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
+  async dmHistory(withUserId: number, beforeId?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'dm:history', { withUserId, beforeTs, limit })
+    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'dm:history', { withUserId, beforeId, limit })
   }
 
   // ─── 会话列表 / 置顶 / 已读 ─────────────────────────────
@@ -1398,6 +1420,96 @@ export class ServerClient extends EventEmitter {
       return { ok: true, destDir, count }
     } catch (err) {
       console.log(`[fs:folder] 异常 ${relPath} ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  // ─── 自定义表情 ──────────────────────────────────────────
+
+  private emojiAuthQ(): string {
+    return `token=${encodeURIComponent(this.token)}`
+  }
+
+  /** 拉取当前用户的表情包分组（收藏包 + 已安装 zip 包）。 */
+  async listEmojiPackets(): Promise<Ack & { data?: { packets: EmojiPacket[] } }> {
+    if (!this.token) { this.logNoToken('listEmojiPackets'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpGet(`${base}/api/emoji/list?${this.emojiAuthQ()}`)
+      const data = parseJson(res.buf.toString('utf8')) as { ok?: boolean; error?: string; packets?: EmojiPacket[] } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `获取表情失败（http ${res.status}）` }
+      return { ok: true, data: { packets: data.packets ?? [] } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 收藏一张聊天图片到个人收藏包。 */
+  async favoriteEmoji(payload: { url?: string; fileId?: string }): Promise<Ack & { data?: { emoji: EmojiItem; packetId: string; duplicated: boolean } }> {
+    if (!this.token) { this.logNoToken('favoriteEmoji'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpPost(`${base}/api/emoji/favorite?${this.emojiAuthQ()}`, { 'Content-Type': 'application/json' }, JSON.stringify(payload))
+      const data = parseJson(res.text) as { ok?: boolean; error?: string; emoji?: EmojiItem; packetId?: string; duplicated?: boolean } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `收藏失败（http ${res.status}）` }
+      return { ok: true, data: { emoji: data.emoji as EmojiItem, packetId: data.packetId ?? '', duplicated: !!data.duplicated } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 上传 zip 表情包安装；checksum 命中时服务端跳过并返回已有包。 */
+  async uploadEmojiPackage(zipPath: string): Promise<Ack & { data?: { packet: EmojiPacket; packetId: string; duplicated: boolean } }> {
+    if (!this.token) { this.logNoToken('uploadEmojiPackage'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const buf = await readFile(zipPath)
+      const name = basename(zipPath)
+      const b = '----moshi-emoji-' + Math.random().toString(16).slice(2)
+      const CRLF = '\r\n'
+      const head = Buffer.from(
+        `--${b}${CRLF}Content-Disposition: form-data; name="file"; filename="${name}"${CRLF}Content-Type: application/zip${CRLF}${CRLF}`
+      )
+      const tail = Buffer.from(`${CRLF}--${b}--${CRLF}`)
+      const body = Buffer.concat([head, buf, tail])
+      const res = await httpPost(`${base}/api/emoji/package?${this.emojiAuthQ()}`, { 'Content-Type': `multipart/form-data; boundary=${b}` }, body)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string; packet?: EmojiPacket; packetId?: string; duplicated?: boolean } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `安装表情包失败（http ${res.status}）` }
+      return { ok: true, data: { packet: data.packet as EmojiPacket, packetId: data.packetId ?? '', duplicated: !!data.duplicated } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 删除单条收藏/包内表情（仅本人）。 */
+  async deleteEmoji(emojiId: number): Promise<Ack> {
+    if (!this.token) { this.logNoToken('deleteEmoji'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpDelete(`${base}/api/emoji/${emojiId}?${this.emojiAuthQ()}`)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `删除失败（http ${res.status}）` }
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 卸载整包（仅本人）。 */
+  async deleteEmojiPacket(packetId: string): Promise<Ack> {
+    if (!this.token) { this.logNoToken('deleteEmojiPacket'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpDelete(`${base}/api/emoji/package/${encodeURIComponent(packetId)}?${this.emojiAuthQ()}`)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `卸载失败（http ${res.status}）` }
+      return { ok: true }
+    } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   }
