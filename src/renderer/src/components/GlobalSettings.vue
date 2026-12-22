@@ -39,7 +39,7 @@ async function saveServer(): Promise<void> {
   const url = buildUrl()
   srvError.value = ''
   try {
-    await window.pantry.serverSaveSettings({ downloadDir: downloadDir.value.trim() || undefined })
+    await window.pantry.serverSaveSettings({ downloadDir: downloadDir.value.trim() })
     // 换服务器：清 token + 断旧会话 + 用新地址重连（渲染层随之回登录页）
     await server.changeServerUrl(url)
     emit('close')
@@ -247,7 +247,7 @@ let offUpdateState: (() => void) | null = null
 
 onMounted(async () => {
   const cfg = await window.pantry.serverGetSettings()
-  downloadDir.value = cfg.downloadDir || ''
+  downloadDir.value = cfg.downloadDirStored ?? cfg.downloadDir ?? ''
   try {
     const u = new URL(cfg.serverUrl)
     srvProtocol.value = u.protocol === 'https:' ? 'https' : 'http'
@@ -307,10 +307,10 @@ onBeforeUnmount(() => {
 
         <p class="modal-desc dl-desc">文件夹下载目录</p>
         <div class="srv-row">
-          <input v-model="downloadDir" class="srv-input" placeholder="例如：Documents/麻薯" />
+          <input v-model="downloadDir" class="srv-input" placeholder="留空=默认文档目录下的麻薯" />
           <button class="dt-btn" @click="chooseDownloadDir"><i class="far fa-folder-open"></i>&nbsp;浏览</button>
         </div>
-        <p class="srv-hint">接收到的文件夹将下载到此目录（按原结构建子目录）</p>
+        <p class="srv-hint">留空时跟随系统「文档」目录；接收到的文件夹按原结构建子目录。</p>
       </div>
 
       <!-- 通知 -->

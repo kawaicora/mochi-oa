@@ -7,6 +7,16 @@
  * 而且同名去重还会在乱名后面继续叠加，变成 "xxx (6) (6).xlsx" 这种结果。
  * 这里统一在落盘前还原成中文原文。
  */
+import { platform } from 'node:os'
+
+// 各平台文件名非法字符：Windows 保留字符集最全；Linux/macOS 仅 '/' 是非法分隔符，
+// 反斜杠、冒号、星号等都是合法文件名字符，不能像 Windows 那样一并替换成下划线。
+const ILLEGAL_SEGMENT_CHARS = platform() === 'win32' ? /[\\/:*?"<>|]/g : /\//g
+
+/** 清洗单个目录/文件段中的非法字符（按当前平台）；空段原样返回，由调用方决定兜底 */
+export function sanitizeSegment(name: string): string {
+  return String(name ?? '').replace(ILLEGAL_SEGMENT_CHARS, '_')
+}
 
 /** 解码单个文件名片段；非法编码（文件名里本来带 % ）时按原样返回 */
 export function decodeUrlName(name: string): string {
@@ -24,5 +34,13 @@ export function decodeUrlPath(p: string): string {
   return String(p ?? '')
     .split('/')
     .map(decodeUrlName)
+    .join('/')
+}
+
+/** 逐段解码并清洗非法字符，得到可安全落盘的相对路径（三端通用） */
+export function decodeAndSanitizePath(p: string): string {
+  return String(p ?? '')
+    .split('/')
+    .map((seg) => sanitizeSegment(decodeUrlName(seg)))
     .join('/')
 }

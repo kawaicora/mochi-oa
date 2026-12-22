@@ -17,14 +17,16 @@ function nameOf(): string {
 
 /** 本地缓存路径 → 主进程 IPC 读文件字节 → blob → 可 seek 的 objectURL（绕开 app-file 协议） */
 async function load(): Promise<void> {
-  const path = app.localCache[props.m.id]?.path
-  if (!path) {
+  // 文档/文件夹是用户可移动路径：先校验缓存仍存在，失效则清缓存（交由服务端重新下载）。
+  const cached = await app.resolveValidCache(props.m.id)
+  if (!cached) {
     src.value = ''
     return
   }
   try {
-    const r = await window.pantry.readAudioFile(path)
+    const r = await window.pantry.readAudioFile(cached.path)
     if (!r.ok || !r.data) {
+      delete app.localCache[props.m.id]
       src.value = ''
       return
     }
@@ -32,6 +34,7 @@ async function load(): Promise<void> {
     objUrl = URL.createObjectURL(new Blob([r.data]))
     src.value = objUrl
   } catch {
+    delete app.localCache[props.m.id]
     src.value = ''
   }
 }

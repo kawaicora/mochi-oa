@@ -418,7 +418,7 @@ async function doCreateDept(): Promise<void> {
 .d-emg-name { flex: 1; font-size: 13px; color: var(--dt-text); }
 .d-emg-phone { font-size: 13px; color: var(--dt-text-2); }
 .modal-mask { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); display: flex; align-items: center; justify-content: center; z-index: 150; }
-.modal { width: 460px; background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); overflow: hidden; }
+.modal { width: min(520px, 88vw); background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); overflow: hidden; }
 .modal-head { padding: 16px 20px; font-size: 15px; font-weight: 600; color: var(--dt-text); border-bottom: 1px solid var(--dt-border-light); }
 .modal-body { padding: 18px 20px; }
 .modal-desc { font-size: 13px; color: var(--dt-text-3); margin: 0 0 10px; }
@@ -427,7 +427,7 @@ async function doCreateDept(): Promise<void> {
 .fld label { display: block; font-size: 12px; color: var(--dt-text-4); margin-bottom: 6px; }
 .input { width: 100%; height: 38px; border: 1px solid var(--dt-border); border-radius: 6px; padding: 0 12px; font-size: 14px; color: var(--dt-text); outline: none; background: #fff; }
 .input:focus { border-color: var(--dt-primary); }
-.cand-list { margin-top: 12px; max-height: 220px; overflow-y: auto; border: 1px solid var(--dt-border-light); border-radius: 8px; }
+.cand-list { margin-top: 12px; max-height: 36vh; overflow-y: auto; border: 1px solid var(--dt-border-light); border-radius: 8px; }
 .cand-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; }
 .cand-row:hover { background: var(--dt-hover); }
 .cand-selected { background: var(--dt-hover); outline: 1px solid var(--dt-primary); }

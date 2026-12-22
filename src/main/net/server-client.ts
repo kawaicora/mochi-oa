@@ -11,10 +11,10 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { getClientLocation } from './location'
 import { getMachineId } from '../machine-id'
-import { decodeUrlPath } from '../url-name'
+import { decodeAndSanitizePath } from '../url-name'
 import { reportServerFailure } from '../server-config'
 import { constants, publicEncrypt, randomUUID } from 'node:crypto'
-import { readFile, writeFile, mkdir, stat } from 'node:fs/promises'
+import { writeFile, mkdir, stat, open, readFile } from 'node:fs/promises'
 import { join, basename, normalize, sep } from 'node:path'
 import type {
   Ack,
@@ -43,6 +43,8 @@ import type {
   RtcSfuInfo,
   RtcChatMessageEvent,
   ServerChatMessage,
+  EmojiItem,
+  EmojiPacket,
   ServerClientState,
   ServerConnState,
   ServerMessageDeleted,
@@ -191,6 +193,26 @@ function httpPost(url: string, headers: Record<string, string>, body: Buffer | s
       reject(e)
     })
     req.write(payload)
+    req.end()
+  })
+}
+
+function httpDelete(url: string): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    let u: URL
+    try {
+      u = new URL(url)
+    } catch (e) {
+      reject(e instanceof Error ? e : new Error('URL 不合法'))
+      return
+    }
+    const mod = u.protocol === 'https:' ? httpsRequest : httpRequest
+    const req = mod(u, { method: 'DELETE' }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c) => chunks.push(Buffer.from(c)))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.on('error', (e) => reject(e))
     req.end()
   })
 }
@@ -1099,24 +1121,24 @@ export class ServerClient extends EventEmitter {
 
   // ─── 消息 ───────────────────────────────────────────────
 
-  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', mentions?: number[], mentionAll?: boolean): Promise<Ack & { data?: { id: string } }> {
+  async sendGroupMessage(groupId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', mentions?: number[], mentionAll?: boolean, emojiKey?: string, emojiPacketId?: string): Promise<Ack & { data?: { id: string } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content, mentions, mentionAll })
+    return emitWithAck<{ id: string }>(this.socket, 'chat:send', { groupId, kind, content, mentions, mentionAll, emojiKey, emojiPacketId })
   }
 
-  async groupHistory(groupId: number, beforeTs?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
+  async groupHistory(groupId: number, beforeId?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'chat:history', { groupId, beforeTs, limit })
+    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'chat:history', { groupId, beforeId, limit })
   }
 
-  async sendDmMessage(toUserId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text'): Promise<Ack & { data?: { id: string } }> {
+  async sendDmMessage(toUserId: number, content: string, kind: 'text' | 'image' | 'file' | 'video' | 'audio' | 'folder' | 'proxy_card' | 'expense_card' | 'advance_card' | 'attendance_card' = 'text', emojiKey?: string, emojiPacketId?: string): Promise<Ack & { data?: { id: string } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ id: string }>(this.socket, 'dm:send', { toUserId, kind, content })
+    return emitWithAck<{ id: string }>(this.socket, 'dm:send', { toUserId, kind, content, emojiKey, emojiPacketId })
   }
 
-  async dmHistory(withUserId: number, beforeTs?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
+  async dmHistory(withUserId: number, beforeId?: number, limit = 50): Promise<Ack & { data?: { messages: ServerChatMessage[] } }> {
     if (!this.socket) return { ok: false, error: '未连接' }
-    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'dm:history', { withUserId, beforeTs, limit })
+    return emitWithAck<{ messages: ServerChatMessage[] }>(this.socket, 'dm:history', { withUserId, beforeId, limit })
   }
 
   // ─── 会话列表 / 置顶 / 已读 ─────────────────────────────
@@ -1267,32 +1289,11 @@ export class ServerClient extends EventEmitter {
   // ─── 文件上传（HTTP 中继） ──────────────────────────────
 
   async uploadFile(filePath: string, companyId = 0): Promise<Ack & { data?: { url?: string; uuid?: string; fileName?: string; size?: number } }> {
-    if (!this.token) { this.logNoToken('uploadFile'); return { ok: false, error: '未登录（无会话 token）' } }
-    const t0 = Date.now()
-    try {
-      const buf = await readFile(filePath)
-      const name = basename(filePath)
-      const boundary = '----moshi-' + Math.random().toString(16).slice(2)
-      const CRLF = '\r\n'
-      const head = Buffer.from(
-        `--${boundary}${CRLF}` +
-        `Content-Disposition: form-data; name="file"; filename="${name.replace(/"/g, '')}"${CRLF}` +
-        'Content-Type: application/octet-stream' + CRLF + CRLF
-      )
-      const tail = Buffer.from(`${CRLF}--${boundary}--${CRLF}`)
-      const body = Buffer.concat([head, buf, tail])
-      const url = `${this._state.serverUrl.replace(/\/$/, '')}/api/upload?token=${encodeURIComponent(this.token)}&company=${companyId}`
-      console.log(`[upload] 上传 ${filePath} (${buf.length}B, company=${companyId})`)
-      // 主进程用 node:http/https 手写 POST（net.fetch 在部分 Electron 版本为 null，不依赖它）
-      const res = await httpPost(url, { 'Content-Type': `multipart/form-data; boundary=${boundary}` }, body)
-      const data = parseJson(res.text) as { ok?: boolean; error?: string; fileName?: string; url?: string; uuid?: string; size?: number } | null
-      console.log(`[upload] 完成 ${name} -> http=${res.status} ok=${data?.ok} url=${data?.url ?? ''} ${Date.now() - t0}ms ${data?.error ?? ''}`)
-      if (!data || typeof data !== 'object' || !data.ok) return { ok: false, error: data?.error || `上传失败（http ${res.status}）` }
-      return { ok: true, data: { url: data.url, uuid: data.uuid, fileName: data.fileName, size: data.size } }
-    } catch (err) {
-      console.log(`[upload] 异常 ${filePath} ${err instanceof Error ? err.message : String(err)} ${Date.now() - t0}ms`)
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
-    }
+    // 统一走分块通道：不再区分大小文件，按 1MB 分片流式上传，避免整文件读入内存。
+    // 仍包成原 { ok, data:{ url, uuid, fileName, size } } 契约，现有调用方无需改动。
+    const up = await this.uploadFileChunked(filePath, undefined, companyId, '', '')
+    if (!up.ok) return { ok: false, error: up.error || '上传失败' }
+    return { ok: true, data: { url: up.url, uuid: up.uuid, fileName: up.fileName, size: up.size } }
   }
 
   // 分块上传（带进度回调；服务端按 uploadId 暂存分块，支持断点续传；relativePath 保留文件夹结构）
@@ -1307,7 +1308,7 @@ export class ServerClient extends EventEmitter {
     const base = this._state.serverUrl.replace(/\/$/, '')
     if (!base) return { ok: false, error: '未配置服务器地址' }
     const authQ = `token=${encodeURIComponent(this.token)}&company=${companyId}`
-    const CHUNK = 1024 * 1024 // 1MB/块
+    const CHUNK = 4 * 1024 * 1024 // 4MB/块
     console.log(`[upload] 开始分块上传 ${filePath} -> ${base}/api/upload/chunk (company=${companyId})`)
     try {
       const uploadId = randomUUID()
@@ -1320,14 +1321,24 @@ export class ServerClient extends EventEmitter {
         : 'application/octet-stream'
       const total = Math.max(1, Math.ceil(size / CHUNK))
       console.log(`[upload] 分块参数 ${name} size=${size} chunks=${total} mime=${mime}`)
-      const CRLF = '\r\n'
-      const buf = await readFile(filePath)
-      const field = (b: string, k: string, v: string): string =>
-        `--${b}${CRLF}Content-Disposition: form-data; name="${k}"${CRLF}${CRLF}${v}${CRLF}`
-
+    const CRLF = '\r\n'
+    const field = (b: string, k: string, v: string): string =>
+      `--${b}${CRLF}Content-Disposition: form-data; name="${k}"${CRLF}${CRLF}${v}${CRLF}`
+    // 大文件按偏移逐块读取：不把整个文件载入内存（整块 Buffer 会撞 2GiB 上限并吃满内存）。
+    const fh = await open(filePath, 'r')
+    try {
       for (let i = 0; i < total; i++) {
         const start = i * CHUNK
-        const end = Math.min(size, start + CHUNK)
+        const length = Math.min(CHUNK, size - start)
+        const chunkBuf = Buffer.alloc(length)
+        let slice: Buffer
+        if (length > 0) {
+          const { bytesRead } = await fh.read(chunkBuf, 0, length, start)
+          if (bytesRead === 0) throw new Error(`读取分片 ${i + 1}/${total} 失败（文件字节不足）`)
+          slice = bytesRead < length ? chunkBuf.subarray(0, bytesRead) : chunkBuf
+        } else {
+          slice = Buffer.alloc(0)
+        }
         const b = '----moshi-' + Math.random().toString(16).slice(2)
         const head = Buffer.from(
           field(b, 'uploadId', uploadId) +
@@ -1337,13 +1348,16 @@ export class ServerClient extends EventEmitter {
           'Content-Type: application/octet-stream' + CRLF + CRLF
         )
         const tail = Buffer.from(`${CRLF}--${b}--${CRLF}`)
-        const body = Buffer.concat([head, buf.subarray(start, end), tail])
+        const body = Buffer.concat([head, slice, tail])
         const res = await httpPost(`${base}/api/upload/chunk?${authQ}`, { 'Content-Type': `multipart/form-data; boundary=${b}` }, body)
         const data = parseJson(res.text) as { ok?: boolean } | null
         console.log(`[upload] 分块 ${i + 1}/${total}: http=${res.status} ok=${data?.ok}`)
         if (!data?.ok) throw new Error(`分块 ${i + 1}/${total} 上传失败（http ${res.status}）`)
         onProgress?.(Math.round(((i + 1) / total) * 100))
       }
+    } finally {
+      await fh.close()
+    }
 
       const compRes = await httpPost(`${base}/api/upload/chunk/complete?${authQ}`, { 'Content-Type': 'application/json' }, JSON.stringify({ uploadId, filename: name, totalChunks: total, mime, relativePath }))
       const comp = parseJson(compRes.text) as { ok?: boolean; error?: string; url?: string; uuid?: string; filename?: string; size?: number } | null
@@ -1387,8 +1401,8 @@ export class ServerClient extends EventEmitter {
         // 服务端在相对 URL 模式下返回 /files/... 相对路径，主进程必须按 base 补全成绝对地址，
         // 否则 httpGet 的 new URL('/files/...') 抛 Invalid URL。
         const fileUrl = joinAbsolute(base, f.url)
-        // 服务端返回的相对路径可能是百分号编码的，落盘前逐段还原中文
-        const localRel = decodeUrlPath(stripCompany(f.relPath))
+        // 服务端返回的相对路径可能是百分号编码的，落盘前逐段还原中文并清洗非法字符（三端通用）
+        const localRel = decodeAndSanitizePath(stripCompany(f.relPath))
         if (!localRel) continue
         const target = normalize(join(destDir, localRel))
         const baseNorm = normalize(destDir)
@@ -1406,6 +1420,96 @@ export class ServerClient extends EventEmitter {
       return { ok: true, destDir, count }
     } catch (err) {
       console.log(`[fs:folder] 异常 ${relPath} ${err instanceof Error ? err.message : String(err)}`)
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  // ─── 自定义表情 ──────────────────────────────────────────
+
+  private emojiAuthQ(): string {
+    return `token=${encodeURIComponent(this.token)}`
+  }
+
+  /** 拉取当前用户的表情包分组（收藏包 + 已安装 zip 包）。 */
+  async listEmojiPackets(): Promise<Ack & { data?: { packets: EmojiPacket[] } }> {
+    if (!this.token) { this.logNoToken('listEmojiPackets'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpGet(`${base}/api/emoji/list?${this.emojiAuthQ()}`)
+      const data = parseJson(res.buf.toString('utf8')) as { ok?: boolean; error?: string; packets?: EmojiPacket[] } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `获取表情失败（http ${res.status}）` }
+      return { ok: true, data: { packets: data.packets ?? [] } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 收藏一张聊天图片到个人收藏包。 */
+  async favoriteEmoji(payload: { url?: string; fileId?: string }): Promise<Ack & { data?: { emoji: EmojiItem; packetId: string; duplicated: boolean } }> {
+    if (!this.token) { this.logNoToken('favoriteEmoji'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpPost(`${base}/api/emoji/favorite?${this.emojiAuthQ()}`, { 'Content-Type': 'application/json' }, JSON.stringify(payload))
+      const data = parseJson(res.text) as { ok?: boolean; error?: string; emoji?: EmojiItem; packetId?: string; duplicated?: boolean } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `收藏失败（http ${res.status}）` }
+      return { ok: true, data: { emoji: data.emoji as EmojiItem, packetId: data.packetId ?? '', duplicated: !!data.duplicated } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 上传 zip 表情包安装；checksum 命中时服务端跳过并返回已有包。 */
+  async uploadEmojiPackage(zipPath: string): Promise<Ack & { data?: { packet: EmojiPacket; packetId: string; duplicated: boolean } }> {
+    if (!this.token) { this.logNoToken('uploadEmojiPackage'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const buf = await readFile(zipPath)
+      const name = basename(zipPath)
+      const b = '----moshi-emoji-' + Math.random().toString(16).slice(2)
+      const CRLF = '\r\n'
+      const head = Buffer.from(
+        `--${b}${CRLF}Content-Disposition: form-data; name="file"; filename="${name}"${CRLF}Content-Type: application/zip${CRLF}${CRLF}`
+      )
+      const tail = Buffer.from(`${CRLF}--${b}--${CRLF}`)
+      const body = Buffer.concat([head, buf, tail])
+      const res = await httpPost(`${base}/api/emoji/package?${this.emojiAuthQ()}`, { 'Content-Type': `multipart/form-data; boundary=${b}` }, body)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string; packet?: EmojiPacket; packetId?: string; duplicated?: boolean } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `安装表情包失败（http ${res.status}）` }
+      return { ok: true, data: { packet: data.packet as EmojiPacket, packetId: data.packetId ?? '', duplicated: !!data.duplicated } }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 删除单条收藏/包内表情（仅本人）。 */
+  async deleteEmoji(emojiId: number): Promise<Ack> {
+    if (!this.token) { this.logNoToken('deleteEmoji'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpDelete(`${base}/api/emoji/${emojiId}?${this.emojiAuthQ()}`)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `删除失败（http ${res.status}）` }
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 卸载整包（仅本人）。 */
+  async deleteEmojiPacket(packetId: string): Promise<Ack> {
+    if (!this.token) { this.logNoToken('deleteEmojiPacket'); return { ok: false, error: '未登录（无会话 token）' } }
+    const base = httpBase(this._state.serverUrl)
+    if (!base) return { ok: false, error: '未配置服务器地址' }
+    try {
+      const res = await httpDelete(`${base}/api/emoji/package/${encodeURIComponent(packetId)}?${this.emojiAuthQ()}`)
+      const data = parseJson(res.text) as { ok?: boolean; error?: string } | null
+      if (!data?.ok) return { ok: false, error: data?.error || `卸载失败（http ${res.status}）` }
+      return { ok: true }
+    } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   }

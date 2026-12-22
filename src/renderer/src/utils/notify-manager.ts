@@ -310,8 +310,9 @@ const resolved = new Map<string, string | null>()
 const warnedMissing = new Set<string>()
 
 function toAppFileUrl(p: string): string {
-  // 整条路径编码进 URL：避免 Windows 盘符 `C:` 被 Chromium 当 host（app-file://c/...）丢掉路径
-  return `app-file:///${encodeURIComponent(p)}`
+  // 整条路径编码进 URL：避免 Windows 盘符 `C:` 被 Chromium 当 host（app-file://c/...）丢掉路径；
+  // 先统一分隔符为 '/'，三端一致，解析端再 normalize 回本机分隔符。
+  return `app-file:///${encodeURIComponent(p.replace(/\\/g, '/'))}`
 }
 
 /** 解析该类型该自定义路径最终要播的文件；失败返回 null */

@@ -284,7 +284,7 @@ function opsOf(m: ServerGroupMember): string[] {
 
 <style scoped>
 .gs-mask { position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: flex; align-items: center; justify-content: center; z-index: 240; }
-.gs-panel { position: relative; width: 440px; max-height: 78vh; display: flex; flex-direction: column; background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.3); overflow: hidden; }
+.gs-panel { position: relative; width: min(600px, 90vw); height: min(78vh, 620px); display: flex; flex-direction: column; background: #fff; border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.3); overflow: hidden; }
 .gs-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid #eee; }
 .gs-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; }
 .gs-sub { font-size: 12px; color: #999; margin-left: 8px; font-weight: 400; }
@@ -295,7 +295,7 @@ function opsOf(m: ServerGroupMember): string[] {
 .gs-btn.danger-btn:hover { border-color: #ff4d4f; color: #ff4d4f; }
 .gs-tip { font-size: 11px; color: #aaa; margin-left: auto; }
 .gs-nick-preview { font-weight: 400; color: #1677ff; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
-.gs-list { flex: 1; overflow-y: auto; padding: 6px 8px; }
+.gs-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px; }
 .gs-member { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; }
 .gs-member:hover { background: #f6f8fa; }
 .gs-mi { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -318,9 +318,9 @@ function opsOf(m: ServerGroupMember): string[] {
 .ctx-item.danger:hover { background: #fff1f0; color: #ff4d4f; }
 .ctx-sep { height: 1px; background: #f0f0f0; margin: 4px 8px; }
 .gs-pick-mask { position: absolute; inset: 0; background: rgba(0,0,0,0.2); display: flex; align-items: center; justify-content: center; }
-.gs-pick { width: 320px; max-height: 60vh; display: flex; flex-direction: column; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
-.gs-pick-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #eee; font-weight: 600; }
-.gs-pick-list { overflow-y: auto; padding: 6px; }
+.gs-pick { width: min(480px, 86vw); height: min(64vh, 520px); display: flex; flex-direction: column; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
+.gs-pick-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid #eee; font-weight: 600; flex-shrink: 0; }
+.gs-pick-list { flex: 1; min-height: 0; overflow-y: auto; padding: 6px; }
 .gs-pick-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px; }
 .gs-pick-item:hover { background: #e6f4ff; }
 .gs-prompt { width: 320px; background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }

@@ -19,7 +19,7 @@ import { serverClient } from './net/server-client'
 import { notify as notifyManager, openMeetingWindow, raiseWindow, resolveSoundFile } from './notif'
 import { loadServerConfig, saveServerConfig } from './server-config'
 import { startSysReport, stopSysReport } from './sys-report'
-import { decodeUrlName } from './url-name'
+import { decodeUrlName, sanitizeSegment } from './url-name'
 import { detectFromBufferAsync } from './update-detect'
 import { checkUpdateJoin } from './check-update'
 
@@ -57,6 +57,18 @@ function decodeAuto(buf: Buffer): string {
     // 回退 GBK
     try { return iconv.decode(buf, 'gbk') } catch { return buf.toString('utf8') }
   }
+}
+
+/** 清洗落盘文件名中的非法字符（按当前平台，规则收口在 url-name）；空名兜底 download.bin */
+function safeFileName(name: string): string {
+  const cleaned = sanitizeSegment(name).trim()
+  return cleaned || 'download.bin'
+}
+
+// 本地绝对路径 → app-file:// URL：先把平台分隔符统一成 '/' 再整条编码，
+// 避免 Windows 反斜杠被 URL 规整；解析端 normalize 还原回本机分隔符。
+function toAppFileUrl(p: string): string {
+  return `app-file:///${encodeURIComponent(p.replace(/\\/g, '/'))}`
 }
 
 /**
@@ -521,17 +533,17 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverConversationRead, (_e, conversationId, lastMessageId) =>
     serverClient.markConversationRead(Number(conversationId) || 0, lastMessageId ? Number(lastMessageId) : null)
   )
-  ipcMain.handle(IpcChannels.serverChatHistory, (_e, groupId, beforeTs, limit) =>
-    serverClient.groupHistory(Number(groupId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
+  ipcMain.handle(IpcChannels.serverChatHistory, (_e, groupId, beforeId, limit) =>
+    serverClient.groupHistory(Number(groupId) || 0, typeof beforeId === 'number' ? beforeId : undefined, typeof limit === 'number' ? limit : undefined)
   )
-  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind, mentions, mentionAll) =>
-    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind), Array.isArray(mentions) ? mentions : undefined, mentionAll === true)
+  ipcMain.handle(IpcChannels.serverChatSend, (_e, groupId, content, kind, mentions, mentionAll, emojiKey, emojiPacketId) =>
+    serverClient.sendGroupMessage(Number(groupId) || 0, String(content), normalizeSendKind(kind), Array.isArray(mentions) ? mentions : undefined, mentionAll === true, typeof emojiKey === 'string' ? emojiKey : undefined, typeof emojiPacketId === 'string' ? emojiPacketId : undefined)
   )
-  ipcMain.handle(IpcChannels.serverDmHistory, (_e, withUserId, beforeTs, limit) =>
-    serverClient.dmHistory(Number(withUserId) || 0, typeof beforeTs === 'number' ? beforeTs : undefined, typeof limit === 'number' ? limit : undefined)
+  ipcMain.handle(IpcChannels.serverDmHistory, (_e, withUserId, beforeId, limit) =>
+    serverClient.dmHistory(Number(withUserId) || 0, typeof beforeId === 'number' ? beforeId : undefined, typeof limit === 'number' ? limit : undefined)
   )
-  ipcMain.handle(IpcChannels.serverDmSend, (_e, toUserId, content, kind) =>
-    serverClient.sendDmMessage(Number(toUserId) || 0, String(content), normalizeSendKind(kind))
+  ipcMain.handle(IpcChannels.serverDmSend, (_e, toUserId, content, kind, emojiKey, emojiPacketId) =>
+    serverClient.sendDmMessage(Number(toUserId) || 0, String(content), normalizeSendKind(kind), typeof emojiKey === 'string' ? emojiKey : undefined, typeof emojiPacketId === 'string' ? emojiPacketId : undefined)
   )
   ipcMain.handle(IpcChannels.serverMessageDelete, (_e, conversationId, messageId, content) =>
     serverClient.deleteMessage(Number(conversationId) || 0, String(messageId), String(content ?? ''))
@@ -539,7 +551,16 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   ipcMain.handle(IpcChannels.serverMessageHardDelete, (_e, conversationId, messageId) =>
     serverClient.hardDeleteMessage(Number(conversationId) || 0, String(messageId))
   )
-  
+
+  // 自定义表情
+  ipcMain.handle(IpcChannels.serverEmojiList, () => serverClient.listEmojiPackets())
+  ipcMain.handle(IpcChannels.serverEmojiFavorite, (_e, payload) =>
+    serverClient.favoriteEmoji({ url: payload?.url, fileId: payload?.fileId })
+  )
+  ipcMain.handle(IpcChannels.serverEmojiPackage, (_e, zipPath) => serverClient.uploadEmojiPackage(String(zipPath)))
+  ipcMain.handle(IpcChannels.serverEmojiDelete, (_e, emojiId) => serverClient.deleteEmoji(Number(emojiId) || 0))
+  ipcMain.handle(IpcChannels.serverEmojiPacketDelete, (_e, packetId) => serverClient.deleteEmojiPacket(String(packetId)))
+
   // 好友
   ipcMain.handle(IpcChannels.serverFriends, () => serverClient.listFriends())
   ipcMain.handle(IpcChannels.serverHolidays, (_e, year) => serverClient.listHolidays(year ? Number(year) : undefined))
@@ -889,13 +910,13 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
       const dir = loadServerConfig().downloadDir
       await mkdir(dir, { recursive: true })
       console.log(`[fs:download] 开始 url=${safeUrl(rawUrl)} name=${name} dir=${dir}`)
-      const safe = name.replace(/[\\/:*?"<>|]/g, '_')
+      const safe = safeFileName(name)
       const originalPath = join(dir, safe)
       // 先检查同名文件是否已存在（避免重复下载同一文件）
       try {
         await stat(originalPath)
         console.log(`[fs:download] 已存在，直接复用 -> ${originalPath}`)
-        return { ok: true, path: originalPath, fileUrl: `app-file:///${encodeURIComponent(originalPath)}` }
+        return { ok: true, path: originalPath, fileUrl: toAppFileUrl(originalPath) }
       } catch {
         // 不存在，继续下载
       }
@@ -921,8 +942,8 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
       }
       await writeFile(dest, dl.buf)
       console.log(`[fs:download] 完成 -> ${dest} ${dl.buf.length}B ${Date.now() - t0}ms`)
-      // 整条 Windows 路径编码进 URL：避免 `C:` 盘符被 Chromium 解析成 host（app-file://c/...）导致路径丢失
-      return { ok: true, path: dest, fileUrl: `app-file:///${encodeURIComponent(dest)}` }
+      // 整条路径编码进 URL：避免 `C:` 盘符被 Chromium 解析成 host（app-file://c/...）导致路径丢失
+      return { ok: true, path: dest, fileUrl: toAppFileUrl(dest) }
     } catch (err) {
       console.log(`[fs:download] 异常 ${err instanceof Error ? err.message : String(err)} ${Date.now() - t0}ms`)
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -1250,8 +1271,23 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
     return { ok: true }
   })
   ipcMain.handle(IpcChannels.appOpenFileLocation, (_e, p) => {
-    if (typeof p === 'string' && p) shell.showItemInFolder(p)
-    return Promise.resolve()
+    const file = typeof p === 'string' ? p : ''
+    if (!file) return { ok: false, error: '缺少文件路径' }
+    if (!existsSync(file)) return { ok: false, error: '文件不存在（可能已被移动或删除）' }
+    shell.showItemInFolder(file)
+    return { ok: true }
+  })
+  // 校验本地路径是否仍存在：接收缓存命中前先 stat，文件被移动/删除则失效回退服务端重下。
+  // stat 失败（路径不存在、无权限、跨盘失联）一律按不存在处理，不臆造本地副本。
+  ipcMain.handle(IpcChannels.appPathExists, async (_e, p) => {
+    const file = typeof p === 'string' ? p : ''
+    if (!file) return { exists: false, isDir: false }
+    try {
+      const st = await stat(file)
+      return { exists: true, isDir: st.isDirectory() }
+    } catch {
+      return { exists: false, isDir: false }
+    }
   })
   /**
    * 用系统默认程序打开本地文件。

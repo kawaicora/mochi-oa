@@ -311,7 +311,7 @@ watch(isOpen, (v) => {
   padding: 16px;
 }
 .ccp-modal {
-  width: 480px;
+  width: min(560px, 90vw);
   max-width: 100%;
   max-height: 80vh;
   background: #fff;
@@ -342,7 +342,7 @@ watch(isOpen, (v) => {
 }
 .ccp-close:hover { color: var(--dt-text); }
 
-.ccp-body { flex: 1; overflow: auto; padding: 8px 14px; }
+.ccp-body { flex: 1; min-height: 0; overflow: auto; padding: 8px 14px; }
 .ccp-empty { color: var(--dt-text-4); text-align: center; padding: 20px 0; font-size: 13px; }
 .ccp-group { margin-bottom: 10px; }
 .ccp-gname {

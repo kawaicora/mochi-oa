@@ -24,6 +24,8 @@ export interface ServerSettings {
   fileTransferMode: 'local' | 'server'
   /** 文件夹/文件下载落盘目录（默认：Documents/麻薯） */
   downloadDir: string
+  /** 配置里持久化的原始下载目录；空串=未自定义、运行时动态解析默认目录（仅供设置页回显） */
+  downloadDirStored?: string
   /** 收到图片/视频/可预览文件时自动下载到本地（默认开） */
   autoDownload: boolean
   /** 音视频通话：音频采样率（Hz，默认 48000） */
@@ -274,6 +276,10 @@ export interface ServerChatMessage {
   kind: MessageKind
   content: string
   fileId?: string
+  /** 自定义表情 key；非表情消息缺省 */
+  emojiKey?: string
+  /** 所属表情包 id；非表情消息缺省 */
+  emojiPacketId?: string
   ts: number
   /** 被 @ 的用户 id 列表 */
   mentions?: number[]
@@ -547,5 +553,24 @@ export interface MainMailInput {
   secure?: boolean
   user?: string
   password: string
+}
+
+/** 单个自定义表情 */
+export interface EmojiItem {
+  id: number
+  key: string
+  filename: string
+  url: string
+  mime: string
+  size: number
+}
+
+/** 表情包（收藏包或 zip 表情包） */
+export interface EmojiPacket {
+  packetId: string
+  packetName: string
+  /** favorite=单张收藏 package=zip 表情包 */
+  source: 'favorite' | 'package' | string
+  emojis: EmojiItem[]
 }
 
