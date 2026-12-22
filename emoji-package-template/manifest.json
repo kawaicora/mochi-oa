@@ -1,0 +1,8 @@
+{
+  "name": "示例表情包",
+  "emojis": {
+    "大笑": "laugh.svg",
+    "点赞": "like.svg",
+    "爱心": "love.svg"
+  }
+}
