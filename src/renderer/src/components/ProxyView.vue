@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useAppStore } from '../stores/app'
 import { useServerStore } from '../stores/server'
 import CompanyContactPicker from './CompanyContactPicker.vue'
 import { toPlain } from '../utils/plain'
-import { fmtHuman } from '../utils/time'
+import { fmtHuman, fmtCountdown } from '../utils/time'
 import { proxyDeepLinkId, clearProxyDeepLink } from '../utils/proxy-deeplink'
 import { removePending, addPending } from '../utils/reminder'
 import { canActApproval } from '../utils/approval'
@@ -89,10 +89,19 @@ function openDetail(r: ProxyReq): void { selected.value = r }
 const proxyOn = ref(!!localStorage.getItem('mochi:proxyActive'))
 const proxyMode = ref<'proxy' | 'tun'>('proxy') // 1 纯代理 / 2 TUN(sing-box)
 const lastProxy = ref<{ host: string; port: number } | null>(null)
-// 手动操作解锁：默认不勾，勾上后连接/断开按钮才可点；自动连接不受此开关影响。
-const manualOn = ref(false)
 // 当前平台系统代理是否需要中间商（macOS 支持账密直连 → false，不显示中间商状态）。
 const needsRelay = ref(true)
+
+// 倒计时：每秒刷新一次当前时间；到期时间取自本地激活记录（自动连接时随凭据一并落盘）
+const nowTick = ref(Date.now())
+const activeExpires = ref('')
+let tickTimer: number | undefined
+function refreshActiveExpiry(): void {
+  try {
+    const raw = localStorage.getItem('mochi:proxyActive')
+    activeExpires.value = (raw ? (JSON.parse(raw) as { expiresAt?: string }).expiresAt : '') || ''
+  } catch { activeExpires.value = '' }
+}
 
 async function load(): Promise<void> {
   if (!companyId.value) return
@@ -172,6 +181,7 @@ async function setProxy(r: ProxyReq): Promise<void> {
       lastProxy.value = { host: r.account.host, port: r.account.port }
       // 持久化代理信息（含 expiresAt 与模式），供启动检查/到期自动断开
       try { localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: r.account.host, port: r.account.port, username: target.username, password: target.password, expiresAt: r.expiresAt || '' })) } catch { console.warn("设置代理配置到本地存储失败") }
+      refreshActiveExpiry()
       // TUN 是全局接管，纯代理走系统代理——提示当前模式
       console.log('[代理] 已开启', mode === 'tun' ? 'TUN(sing-box) 全局代理' : '系统纯代理', r.account.host + ':' + r.account.port)
     } else alert('设置' + (mode === 'tun' ? 'TUN' : '代理') + '失败：' + (ack.error || ''))
@@ -182,7 +192,7 @@ async function clearProxy(): Promise<void> {
     // 两条链路都清：先停 TUN（sing-box 进程），再清系统代理并释放本地中间商
     await window.pantry.tunProxyClear()
     const ack = await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
-    if (ack.ok) { proxyOn.value = false; try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ } } else alert('断开失败：' + (ack.error || ''))
+    if (ack.ok) { proxyOn.value = false; refreshActiveExpiry(); try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ } } else alert('断开失败：' + (ack.error || ''))
   } catch (e) { console.error('[代理] 断开异常', e) }
 }
 
@@ -212,6 +222,7 @@ async function connectServer(): Promise<void> {
       okMsg.value = '已连接代理：' + s.name + '（' + s.host + ':' + s.port + '）'
       // 持久化，供启动检查/到期自动断开
       try { localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode: 'proxy', host: s.host, port: s.port, username: target.username, password: target.password, expiresAt: '' })) } catch { /* ignore */ }
+      refreshActiveExpiry()
     } else alert('连接代理失败：' + (ack.error || ''))
   } catch (e) { console.error('[代理] 连接服务器异常', e); alert('连接代理异常') }
 }
@@ -219,13 +230,14 @@ async function disconnectServer(): Promise<void> {
   err.value = ''; okMsg.value = ''
   try {
     const ack = await window.pantry.systemProxyClear(toPlain({ host: selServer.value?.host, port: selServer.value?.port }))
-    if (ack.ok) { srvOn.value = false; okMsg.value = '已断开代理'; try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ } } else alert('断开代理失败：' + (ack.error || ''))
+    if (ack.ok) { srvOn.value = false; okMsg.value = '已断开代理'; refreshActiveExpiry(); try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ } } else alert('断开代理失败：' + (ack.error || ''))
   } catch (e) { console.error('[代理] 断开服务器异常', e) }
 }
 
 const statusLabel: Record<string, string> = { pending: '待审批', approved: '已通过', rejected: '已拒绝', renew_pending: '续期中' }
 
 onMounted(async () => {
+  tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
   try {
     const n = await window.pantry.systemProxyNeedsRelay()
     needsRelay.value = (n.data as { needsRelay?: boolean } | undefined)?.needsRelay !== false
@@ -235,6 +247,7 @@ onMounted(async () => {
   // 自动创建本地中间商并接入已开通账号（账号密码不在界面展示）
   await app.ensureAutoProxy()
   proxyOn.value = !!localStorage.getItem('mochi:proxyActive')
+  refreshActiveExpiry()
   // 深链：若来自消息卡片，切到对应 tab 并高亮
   if (proxyDeepLinkId.value) {
     const id = proxyDeepLinkId.value
@@ -244,6 +257,10 @@ onMounted(async () => {
     const el = document.querySelector(`[data-req-id="${id}"]`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
+})
+
+onUnmounted(() => {
+  if (tickTimer !== undefined) window.clearInterval(tickTimer)
 })
 </script>
 
@@ -258,16 +275,15 @@ onMounted(async () => {
     <div v-if="myTab === 'mine'" class="pv-form">
       <div class="pv-t">代理服务器连接</div>
       <div class="pv-row"><label>服务器</label>
-        <select v-model="selServer" class="pv-select" :disabled="!manualOn">
+        <select v-model="selServer" class="pv-select">
           <option :value="null" disabled>选择代理服务器</option>
           <option v-for="s in servers" :key="s.host + ':' + s.port" :value="s">{{ s.name }}（{{ s.host }}:{{ s.port }}）</option>
         </select>
       </div>
       <div class="pv-row"><span :class="['pv-state', srvOn ? 'on' : 'off']">{{ srvOn ? '中间代理已连接' : '中间代理未连接' }}</span></div>
-      <div class="pv-row"><label><input type="checkbox" v-model="manualOn" /> 允许手动设置</label></div>
       <div class="pv-row">
-        <button class="pv-submit" :disabled="!manualOn" @click="connectServer">连接代理</button>
-        <button v-if="srvOn" :disabled="!manualOn" @click="disconnectServer">断开代理</button>
+        <button class="pv-submit" @click="connectServer">连接代理</button>
+        <button v-if="srvOn" @click="disconnectServer">断开代理</button>
       </div>
     </div>
 
@@ -285,7 +301,8 @@ onMounted(async () => {
       <div class="pv-row"><button class="pv-submit" @click="submit">提交申请</button></div>
       <div v-if="proxyOn" class="pv-on">
         <span :class="['pv-state', 'on']">{{ needsRelay ? '中间代理已连接' : '代理已连接' }}</span>
-        <button :disabled="!manualOn" @click="clearProxy">断开代理</button>
+        <span v-if="fmtCountdown(activeExpires, nowTick)" class="pv-cd">剩余 {{ fmtCountdown(activeExpires, nowTick) }}</span>
+        <button @click="clearProxy">断开代理</button>
       </div>
     </div>
 
@@ -305,16 +322,19 @@ onMounted(async () => {
         <div class="pv-reason">{{ r.reason }}</div>
         <div class="pv-meta">{{ fmtHuman(r.createdAt) }}　时长 {{ r.durationDays }} 天</div>
         <div v-if="r.account" class="pv-acc">
-          <div class="pv-row"><span :class="['pv-state', proxyOn ? 'on' : 'off']">{{ proxyOn ? (needsRelay ? '中间代理已连接' : '代理已连接') : (needsRelay ? '中间代理未连接' : '代理未连接') }}</span></div>
+          <div class="pv-row">
+            <span :class="['pv-state', proxyOn ? 'on' : 'off']">{{ proxyOn ? (needsRelay ? '中间代理已连接' : '代理已连接') : (needsRelay ? '中间代理未连接' : '代理未连接') }}</span>
+            <span v-if="fmtCountdown(r.expiresAt, nowTick)" class="pv-cd">剩余 {{ fmtCountdown(r.expiresAt, nowTick) }}</span>
+          </div>
           <div class="pv-mode">
             <span class="pv-mode-t">连接模式：</span>
-            <label><input type="radio" :value="'proxy'" v-model="proxyMode" :disabled="proxyOn || !manualOn" /> 纯代理</label>
-            <label><input type="radio" :value="'tun'" v-model="proxyMode" :disabled="proxyOn || !manualOn" /> TUN（sing-box 全局，含 UDP）</label>
+            <label><input type="radio" :value="'proxy'" v-model="proxyMode" /> 纯代理</label>
+            <label><input type="radio" :value="'tun'" v-model="proxyMode" /> TUN（sing-box 全局，含 UDP）</label>
             <span v-if="proxyOn" class="pv-mode-on">当前：{{ proxyMode === 'tun' ? 'TUN 全局' : '系统纯代理' }}</span>
           </div>
           <div class="pv-acc-btns">
-            <button v-if="!proxyOn" :disabled="!manualOn" @click="setProxy(r)">设置代理</button>
-            <button v-else :disabled="!manualOn" @click="clearProxy">断开代理</button>
+            <button v-if="!proxyOn" @click="setProxy(r)">设置代理</button>
+            <button v-else @click="clearProxy">断开代理</button>
           </div>
         </div>
       </div>
@@ -379,6 +399,7 @@ onMounted(async () => {
 .pv-mode label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .pv-mode input { margin: 0; }
 .pv-mode-on { color: #2fbb6b; font-weight: 600; }
+.pv-cd { color: var(--dt-text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 .pv-acc-btns { margin-top: 6px; }
 .pv-acc-btns button, .pv-acts button { margin-right: 8px; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
 .pv-approve { background: #2fbb6b; color: #fff; border: none; }
