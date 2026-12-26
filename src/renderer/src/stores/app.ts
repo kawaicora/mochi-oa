@@ -552,7 +552,9 @@ export const useAppStore = defineStore('app', () => {
   // 业务通知（proxy/attendance 审批推送）→ 弹窗 + 消息铃声
   window.pantry.onCompanyNotified((d) => {
     try {
-      const p = (d ?? {}) as { title?: string; body?: string; requestId?: number; type?: string; companyId?: number }
+      const p = (d ?? {}) as { title?: string; body?: string; requestId?: number; type?: string; companyId?: number; account?: { host?: string; port?: number; username?: string; password?: string; expiresAt?: string } }
+      // 上网申请审批通过：自动创建中间商并接入新账号（凭据不展示到界面）
+      if (p.type === 'proxy_request_approved') void ensureAutoProxy(p.account ? { host: p.account.host || '', port: Number(p.account.port) || 0, username: p.account.username || '', password: p.account.password || '', expiresAt: p.account.expiresAt } : undefined)
       const cid = p.companyId ?? activeCompanyId.value
       void notifyEvent({
         kind: 'company',
@@ -663,6 +665,79 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  // ─── 出网代理：本地中间商（无鉴权转发）自动创建并连接，账号密码只用于自动配置，不在界面展示 ───
+  interface ProxyActiveRecord {
+    mode: 'proxy' | 'tun'
+    host: string
+    port: number
+    username: string
+    password: string
+    expiresAt?: string
+  }
+
+  function readStoredProxy(): ProxyActiveRecord | null {
+    try {
+      const raw = localStorage.getItem('mochi:proxyActive')
+      if (!raw) return null
+      const info = JSON.parse(raw) as ProxyActiveRecord
+      if (!info.host || !info.port) return null
+      if (info.expiresAt && new Date(info.expiresAt).getTime() < Date.now()) {
+        try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ }
+        return null
+      }
+      return info
+    } catch { return null }
+  }
+
+  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
+    // 先清掉可能残留的另一模式链路（TUN 进程 / 系统代理），避免双链路并存
+    await window.pantry.tunProxyClear()
+    const ack = mode === 'tun'
+      ? await window.pantry.tunProxySet(toPlain(target))
+      : await window.pantry.systemProxySet(toPlain(target))
+    if (ack.ok) {
+      try {
+        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, expiresAt: target.expiresAt || '' }))
+      } catch { /* ignore */ }
+      console.log('[proxy] 中间商代理已自动连接', target.host + ':' + target.port)
+      return true
+    }
+    console.error('[proxy] 自动连接失败', ack.error)
+    return false
+  }
+
+  /** 自动创建本地中间商并接入本人已开通且未过期的代理账号；凭据不展示到界面。
+   *  有效期以服务端最新 expiresAt 为准（续期叠加后时间顺延，本地缓存可能滞后）；
+   *  通知随附账号凭据时直接接入，否则回拉列表；离线时用本地未过期记录兜底重连。 */
+  async function ensureAutoProxy(hint?: { host: string; port: number; username: string; password: string; expiresAt?: string }): Promise<void> {
+    if (!activeCompanyId.value) return
+    // 0) 审批通知随附账号凭据：直接写入本地中间商并接入，无需再回拉列表
+    if (hint && hint.host && hint.port) {
+      await applyProxyTarget({ host: hint.host, port: hint.port, username: hint.username || '', password: hint.password || '', expiresAt: hint.expiresAt }, 'proxy')
+      return
+    }
+    // 1) 优先拉服务端本人申请，找 approved 未过期账号自动接入（含续期叠加后的最新到期时间）
+    const ack = await window.pantry.serverProxyList({ companyId: activeCompanyId.value, mine: true })
+    if (ack.ok) {
+      const reqs = (ack.data as { requests?: Array<{ status: string; expiresAt?: string; account?: { host: string; port: number; username: string; password?: string } | null }> } | undefined)?.requests ?? []
+      for (const r of reqs) {
+        if (r.status !== 'approved' || !r.account) continue
+        const acc = r.account
+        if (!acc.host || !acc.port) continue
+        if (r.expiresAt && new Date(r.expiresAt).getTime() < Date.now()) continue
+        await applyProxyTarget({ host: acc.host, port: acc.port, username: acc.username || '', password: acc.password || '', expiresAt: r.expiresAt }, 'proxy')
+        return
+      }
+      return
+    }
+    // 2) 离线兜底：本地已有未过期记录才重连
+    const saved = readStoredProxy()
+    if (saved) {
+      await applyProxyTarget(saved, saved.mode === 'tun' ? 'tun' : 'proxy')
+      return
+    }
+  }
+
   async function bootstrap(): Promise<void> {
     loading.value = true
     try {
@@ -678,19 +753,8 @@ export const useAppStore = defineStore('app', () => {
       await switchCompany(first)
       await Promise.all([refreshGroups(), refreshFriends(), refreshConversations(), refreshGroupInvites(), refreshCompanyInvites()])
       ready.value = true
-      // 启动代理生命周期检查：只做日志断言，不自动改系统代理（避免误配置导致用户离线）
-      try {
-        const raw = localStorage.getItem('mochi:proxyActive')
-        if (raw) {
-          const info = JSON.parse(raw) as { host: string; port: number; expiresAt?: string }
-          if (info.expiresAt && new Date(info.expiresAt).getTime() < Date.now()) {
-            console.log('[proxy] 启动检查：本地代理账号已过期，请手动断开代理')
-            localStorage.removeItem('mochi:proxyActive')
-          } else {
-            console.log('[proxy] 启动检查：本地有未过期账号（系统代理需用户手动重设，不自动修改）')
-          }
-        }
-      } catch (e) { console.error('[proxy] 启动检查异常', e) }
+      // 启动后自动创建本地中间商并接入本人已开通且未过期的代理账号（凭据不落地到界面）
+      void ensureAutoProxy()
       // 启动 1h 循环提醒：定时复查仍 pending 的审批，重新弹业务通知
       startReminder(async () => {
         try {
@@ -1720,6 +1784,7 @@ export const useAppStore = defineStore('app', () => {
     resolveValidCache,
     failUpload,
     bootstrap,
+    ensureAutoProxy,
     refreshCompanies,
     refreshDepartments,
     refreshMembers,

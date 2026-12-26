@@ -11,6 +11,8 @@ import { writeFileSync, mkdirSync, existsSync, rmSync, chmodSync, readdirSync } 
 import path from 'node:path'
 import os from 'node:os'
 import { app } from 'electron'
+import { startLocalForward, stopLocalForward } from './local-proxy'
+import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
 
 export interface TunTarget { host: string; port: number; username?: string; password?: string }
 
@@ -73,18 +75,23 @@ function resolveSingBox(): string | null {
   return null
 }
 
-/** 生成 sing-box TUN 配置：TUN inbound（auto_route 接管全流量含 UDP）+ http 出站指向服务端代理。 */
-function buildConfig(t: TunTarget): string {
+/** 生成 sing-box TUN 配置：TUN inbound（auto_route 接管全流量含 UDP）。
+ *  Windows/Linux：出站挂本地中间商（无鉴权，认证在中间商层完成）。
+ *  macOS：系统/出站支持账密直连，跳过中间商，出站直连远端带账密。 */
+function buildConfig(remote: TunTarget, local: { host: string; port: number } | null): string {
   const tunAddr = ['172.19.0.1/30']
+  const relayOutbound = local
+    ? { type: 'http', tag: 'proxy', server: local.host, server_port: local.port }
+    : {
+        type: 'http', tag: 'proxy', server: remote.host, server_port: remote.port,
+        username: remote.username || '', password: remote.password || ''
+      }
   return JSON.stringify({
     log: { level: 'info' },
     inbounds: [
       { type: 'tun', tag: 'tun-in', address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
     ],
-    outbounds: [
-      { type: 'http', tag: 'proxy', server: t.host, server_port: Number(t.port), username: t.username || '', password: t.password || '' },
-      { type: 'direct', tag: 'direct' }
-    ],
+    outbounds: [relayOutbound, { type: 'direct', tag: 'direct' }],
     route: { final: 'proxy', auto_detect_interface: true }
   }, null, 2)
 }
@@ -97,15 +104,39 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
 
   stopTunProxy() // 先停旧的
 
+  // 第一步：直连远端代理验证账密与连通性，失败则不起中间商、不写 TUN 配置。
+  const remote = await probeRemoteProxy(t)
+  if (!remote.ok) return { ok: false, error: '远端代理验证失败：' + (remote.error || remote.status || '未知错误') }
+  console.log('[tun] 远端代理验证通过', remote.status || '')
+
   const exe = resolveSingBox()
   if (!exe) return { ok: false, error: '未找到内置 sing-box 二进制，请确认随包资源完整' }
   tunExePath = exe
+
+  // Windows/Linux：起本地无鉴权中间商，sing-box 出站只连 127.0.0.1，认证在中间商层完成。
+  // macOS：出站支持账密直连，跳过中间商，直接连远端（由系统代理同一模式选择控制）。
+  const useRelay = process.platform !== 'darwin'
+  let localPort = 0
+  if (useRelay) {
+    try {
+      localPort = await startLocalForward(host, port, t.username || '', t.password || '')
+    } catch (e) {
+      return { ok: false, error: '本地中间商启动失败：' + String(e) }
+    }
+    // 第三步：经中间商复测可上网，失败回滚中间商，不写 TUN 配置。
+    const local = await probeLocalProxy(localPort)
+    if (!local.ok) {
+      stopLocalForward()
+      return { ok: false, error: '本地中间商出口验证失败：' + (local.error || local.status || '未知错误') }
+    }
+    console.log('[tun] 中间商出口验证通过', local.status || '')
+  }
 
   // 配置文件写到临时目录
   const confDir = path.join(os.tmpdir(), 'mochi-tun')
   if (!existsSync(confDir)) mkdirSync(confDir, { recursive: true })
   tunConfigPath = path.join(confDir, 'config.json')
-  writeFileSync(tunConfigPath, buildConfig({ host, port, username: t.username, password: t.password }), 'utf8')
+  writeFileSync(tunConfigPath, buildConfig(t, useRelay ? { host: '127.0.0.1', port: localPort } : null), 'utf8')
 
   // Linux 需可执行位
   if (process.platform !== 'win32') { try { chmodSync(exe, 0o755) } catch { /* ignore */ } }
@@ -113,14 +144,20 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   try {
     if (process.platform === 'win32') {
       const elevated = await spawnElevatedWindows(exe, ['run', '-c', tunConfigPath])
+      if (!elevated.ok) stopLocalForward()
       return elevated
     }
     if (process.platform === 'darwin') {
-      return await spawnElevatedMac(exe, ['run', '-c', tunConfigPath])
+      const mac = await spawnElevatedMac(exe, ['run', '-c', tunConfigPath])
+      if (!mac.ok) stopLocalForward()
+      return mac
     }
     // Linux：直接 spawn；若无 root 权限，TUN 网卡创建失败会立即报错
-    return await spawnDirect(exe, ['run', '-c', tunConfigPath])
+    const direct = await spawnDirect(exe, ['run', '-c', tunConfigPath])
+    if (!direct.ok) stopLocalForward()
+    return direct
   } catch (e) {
+    stopLocalForward()
     return { ok: false, error: String(e) }
   }
 }

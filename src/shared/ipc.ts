@@ -265,6 +265,7 @@ export const IpcChannels = {
   // 设置/断开系统代理（主进程本地操作，不走 socket）
   systemProxySet: 'system:proxy:set',
   systemProxyClear: 'system:proxy:clear',
+  systemProxyNeedsRelay: 'system:proxy:needs-relay',
   // TUN 全局代理（sing-box）：模式2
   tunProxySet: 'system:tun:set',
   tunProxyClear: 'system:tun:clear',
