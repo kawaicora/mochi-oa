@@ -53,6 +53,27 @@ export async function runElevated(args: string[], opts?: { cwd?: string }): Prom
   return linuxElevated(args, opts)
 }
 
+export interface SpawnDetachedResult extends ElevatedResult {
+  /** 当前进程已具备权限，未走提权；由调用方自行直接 spawn 并保留句柄。 */
+  alreadyElevated?: boolean
+}
+
+/** shell 单引号转义（macOS/Linux 用）。 */
+const shQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
+
+/**
+ * 以管理员/root 权限后台启动一个常驻进程（不等待其退出）。
+ * 用于 TUN 这类需要高权限、长期运行的守护进程：
+ * - 已具备权限：返回 alreadyElevated=true，调用方直接 spawn 保留句柄；
+ * - 未具备权限：按平台走原生授权弹窗（Windows UAC / macOS 密码框 / Linux pkexec·sudo），拉起后立即返回。
+ */
+export async function spawnElevatedDetached(exe: string, args: string[], opts?: { cwd?: string }): Promise<SpawnDetachedResult> {
+  if (isElevated()) return { ok: true, alreadyElevated: true }
+  if (process.platform === 'win32') return winSpawnDetached(exe, args, opts)
+  if (process.platform === 'darwin') return macSpawnDetached(exe, args, opts)
+  return linuxSpawnDetached(exe, args, opts)
+}
+
 // ─── Windows：PowerShell Start-Process -Verb RunAs ──────
 async function winElevated(args: string[], opts?: { cwd?: string }): Promise<ElevatedResult> {
   // 把命令包装成 PowerShell 脚本，用 -Verb RunAs 提权
@@ -140,4 +161,64 @@ export async function winElevatedRegAdd(keyPath: string, valueName: string, valu
 /** 以管理员权限删除注册表值（Windows 专用） */
 export async function winElevatedRegDelete(keyPath: string, valueName: string): Promise<ElevatedResult> {
   return runElevated(['reg', 'delete', keyPath, '/v', valueName, '/f'])
+}
+
+// ─── 常驻进程：后台提权启动（不等待退出） ──────────────────
+
+/** Windows：Start-Process -Verb RunAs 拉起常驻进程，不等退出。 */
+async function winSpawnDetached(exe: string, args: string[], opts?: { cwd?: string }): Promise<ElevatedResult> {
+  const psQuote = (s: string) => `'${s.replace(/'/g, "''")}'`
+  const argLine = args.map(psQuote).join(',')
+  const ps = `Start-Process -FilePath ${psQuote(exe)} -ArgumentList ${argLine} -Verb RunAs -WindowStyle Hidden`
+  try {
+    await execFileAsync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], {
+      cwd: opts?.cwd, windowsHide: true, timeout: 30000
+    })
+    return { ok: true }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (/cancel|操作已被用户取消|running this command/i.test(msg)) {
+      return { ok: false, cancelled: true, error: '用户取消了管理员授权' }
+    }
+    return { ok: false, error: msg }
+  }
+}
+
+/** macOS：osascript 提权后后台拉起常驻进程（nohup + 后台，立即返回）。 */
+async function macSpawnDetached(exe: string, args: string[], opts?: { cwd?: string }): Promise<ElevatedResult> {
+  const inner = [exe, ...args].map(shQuote).join(' ')
+  const bg = `nohup ${inner} >/dev/null 2>&1 &`
+  const cwdPart = opts?.cwd ? `cd ${shQuote(opts.cwd)} && ` : ''
+  const script = `do shell script "${cwdPart}${bg.replace(/"/g, '\\"')}" with administrator privileges`
+  try {
+    await execFileAsync('osascript', ['-e', script], { timeout: 30000 })
+    return { ok: true }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (/User canceled|127/i.test(msg)) return { ok: false, cancelled: true, error: '用户取消了授权' }
+    return { ok: false, error: msg }
+  }
+}
+
+/** Linux：优先 pkexec（Polkit 图形授权），退回 sudo；后台拉起常驻进程。 */
+async function linuxSpawnDetached(exe: string, args: string[], opts?: { cwd?: string }): Promise<ElevatedResult> {
+  const inner = [exe, ...args].map(shQuote).join(' ')
+  const bg = `nohup ${inner} >/dev/null 2>&1 &`
+  const runWith = async (tool: string) => {
+    await execFileAsync(tool, ['/bin/sh', '-c', bg], { cwd: opts?.cwd, timeout: 30000 })
+  }
+  try {
+    await runWith('pkexec')
+    return { ok: true }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (/authentication cancelled/i.test(msg)) return { ok: false, cancelled: true, error: '用户取消了授权' }
+    try {
+      await runWith('sudo')
+      return { ok: true }
+    } catch (e2) {
+      const msg2 = e2 instanceof Error ? e2.message : String(e2)
+      return { ok: false, error: msg2 || msg }
+    }
+  }
 }

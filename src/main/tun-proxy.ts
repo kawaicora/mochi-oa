@@ -6,14 +6,14 @@
  *   - macOS：用 osascript administrator privileges 提权。
  *   - Linux：要求以 root/sudo 运行客户端；否则尝试 pkexec。
  */
-import { spawn, ChildProcess } from 'node:child_process'
-import { writeFileSync, mkdirSync, existsSync, rmSync, chmodSync, readdirSync } from 'node:fs'
+import { spawn, ChildProcess, execFile } from 'node:child_process'
+import { writeFileSync, mkdirSync, existsSync, rmSync, chmodSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
 import { app } from 'electron'
 import { startLocalForward, stopLocalForward } from './local-proxy'
 import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
 import { clearSystemProxy } from './system-proxy'
+import { isElevated, spawnElevatedDetached } from './elevate'
 
 export interface TunTarget { host: string; port: number; username?: string; password?: string }
 
@@ -25,6 +25,14 @@ const SING_VERSION = '1.14.3'
 /** TUN 虚拟网卡内网地址（校验网卡是否创建以此地址是否出现在接口上为准）。 */
 const TUN_INET4 = '172.19.0.1/30'
 const TUN_IF_NAME = 'mochi-tun'
+
+/** TUN 配置/日志目录：放 userData 稳定目录，提权后的进程也能稳定读取（不依赖被清理/重定向的临时目录）。 */
+function tunDir(): string {
+  return path.join(app.getPath('userData'), 'mochi-tun')
+}
+function tunLogPath(): string {
+  return path.join(tunDir(), 'sing-box.log')
+}
 
 /**
  * 资源根目录口径（与 branding.ts / remote-input.ts 一致）：
@@ -91,7 +99,7 @@ function buildConfig(remote: TunTarget, local: { host: string; port: number } | 
         username: remote.username || '', password: remote.password || ''
       }
   return JSON.stringify({
-    log: { level: 'info' },
+    log: { level: 'info', output: tunLogPath() },
     inbounds: [
       { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
     ],
@@ -100,13 +108,26 @@ function buildConfig(remote: TunTarget, local: { host: string; port: number } | 
   }, null, 2)
 }
 
+/** 判断现有 TUN 是否为本软件创建且仍在运行（我方网卡 + 我方进程同时命中）。 */
+async function oursTunRunning(): Promise<boolean> {
+  const adapter = await oursAdapterPresent()
+  if (!adapter) return false
+  if (process.platform === 'win32') return winSingBoxRunning()
+  return !!tunProc
+}
+
 /** 启动 TUN 全局代理。Windows 提权（UAC），macOS 提权（osascript），Linux 需 root。 */
 export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?: string }> {
   const host = (t.host || '').trim()
   const port = Number(t.port)
   if (!host || !port) return { ok: false, error: '代理地址不完整' }
 
-  stopTunProxy() // 先停旧的
+  // 归属判断：已有我方 TUN 在运行就直接沿用，不重复拉起；第三方网卡/进程保留不动。
+  if (await oursTunRunning()) {
+    console.log('[tun] 已有我方 TUN 在运行，直接复用')
+    return { ok: true }
+  }
+  await stopTunProxy() // 仅清理我方残留（归属守卫，不碰第三方）
 
   // 第一步：直连远端代理验证账密与连通性，失败则不起中间商、不写 TUN 配置。
   const remote = await probeRemoteProxy(t)
@@ -136,25 +157,26 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
     console.log('[tun] 中间商出口验证通过', local.status || '')
   }
 
-  // 配置文件写到临时目录
-  const confDir = path.join(os.tmpdir(), 'mochi-tun')
-  if (!existsSync(confDir)) mkdirSync(confDir, { recursive: true })
-  tunConfigPath = path.join(confDir, 'config.json')
+  // 配置写到 userData 稳定目录（提权后的进程也能稳定读取），日志同目录落盘
+  const dir = tunDir()
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  tunConfigPath = path.join(dir, 'config.json')
   writeFileSync(tunConfigPath, buildConfig(t, useRelay ? { host: '127.0.0.1', port: localPort } : null), 'utf8')
 
   // Linux 需可执行位
   if (process.platform !== 'win32') { try { chmodSync(exe, 0o755) } catch { /* ignore */ } }
 
+  // 预检：先在当前进程内校验配置合法性，避免拉起一个启动即退出的死进程
+  const chk = await checkConfig(exe, tunConfigPath)
+  if (!chk.ok) {
+    stopLocalForward()
+    return { ok: false, error: 'TUN 配置校验失败：' + chk.error }
+  }
+
+  // 先判断自身是否有权限：有权限直接 spawn 保留句柄；无权限走三端统一提权弹窗后后台拉起
   let started: { ok: boolean; error?: string }
   try {
-    if (process.platform === 'win32') {
-      started = await spawnElevatedWindows(exe, ['run', '-c', tunConfigPath])
-    } else if (process.platform === 'darwin') {
-      started = await spawnElevatedMac(exe, ['run', '-c', tunConfigPath])
-    } else {
-      // Linux：直接 spawn；若无 root 权限，TUN 网卡创建失败会立即报错
-      started = await spawnDirect(exe, ['run', '-c', tunConfigPath])
-    }
+    started = await launchTunDaemon(exe, ['run', '-c', tunConfigPath])
   } catch (e) {
     stopLocalForward()
     return { ok: false, error: String(e) }
@@ -167,9 +189,10 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   // 必须确认 TUN 虚拟网卡已真正创建（Windows/macOS 同口径）：在接口上等待 TUN 内网地址出现。
   const up = await waitTunUp(4000)
   if (!up) {
+    const tail = readLogTail()
     await stopTunProxy()
     stopLocalForward()
-    return { ok: false, error: 'TUN 虚拟网卡未创建（需管理员/root 权限或 wintun 驱动），已回滚' }
+    return { ok: false, error: 'TUN 虚拟网卡未创建（需管理员/root 权限或 wintun 驱动）' + (tail ? '：' + tail : '，已回滚') }
   }
 
   // TUN 接管全流量：清掉本机可能残留的我方系统 HTTP 代理（第三方代理由系统代理守卫保留不动）。
@@ -177,40 +200,36 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   return started
 }
 
-/** Windows：若当前非 elevated，用 Start-Process -Verb RunAs 提权（UAC）；否则直接 spawn。 */
-function spawnElevatedWindows(exe: string, args: string[]): Promise<{ ok: boolean; error?: string }> {
+/** 预检配置：在当前进程内跑 sing-box check，返回校验错误信息。 */
+function checkConfig(exe: string, cfg: string): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
-    const { execFile } = require('node:child_process') as typeof import('node:child_process')
-    execFile('net', ['session'], (err) => {
-      const isAdmin = !err
-      if (isAdmin) {
-        resolve(spawnDirect(exe, args))
-        return
-      }
-      // 非 admin：提权启动（UAC），进程由用户确认；停止用 taskkill
-      const argStr = [exe, ...args].map((a) => `"${a.replace(/"/g, '""')}"`).join(' ')
-      const { exec } = require('node:child_process') as typeof import('node:child_process')
-      exec(`powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList 'run','-c','${tunConfigPath.replace(/'/g, "''")}'"`, (e) => {
-        if (e) { console.error('[tun] 提权启动失败（用户可能取消 UAC）', e); resolve({ ok: false, error: '提权启动失败：' + e.message }) }
-        else { console.log('[tun] 已发起 UAC 提权启动 sing-box'); resolve({ ok: true }) }
-      })
+    execFile(exe, ['check', '-c', cfg], { windowsHide: true }, (err, _stdout, stderr) => {
+      if (err) return resolve({ ok: false, error: String(stderr || err.message || '').slice(0, 300) })
+      resolve({ ok: true })
     })
   })
 }
 
-/** macOS：用 osascript 以管理员权限运行。 */
-function spawnElevatedMac(exe: string, args: string[]): Promise<{ ok: boolean; error?: string }> {
-  return new Promise((resolve) => {
-    const argStr = [exe, ...args].map((a) => `"${a.replace(/"/g, '\\"')}"`).join(' ')
-    const { exec } = require('node:child_process') as typeof import('node:child_process')
-    exec(`osascript -e 'do shell script "${argStr}" with administrator privileges'`, (e) => {
-      if (e) { console.error('[tun] macOS 提权失败', e); resolve({ ok: false, error: 'macOS 提权失败：' + e.message }) }
-      else { console.log('[tun] macOS sing-box 已提权启动'); resolve({ ok: true }) }
-    })
-  })
+/** 读取 sing-box 日志末尾几行，便于把真实 FATAL 带回界面。 */
+function readLogTail(): string {
+  try {
+    if (!existsSync(tunLogPath())) return ''
+    const txt = readFileSync(tunLogPath(), 'utf8')
+    const lines = txt.trim().split(/\r?\n/).filter(Boolean)
+    return lines.slice(-3).join(' | ').slice(0, 300)
+  } catch { return '' }
 }
 
-/** 直接 spawn 并保持句柄（Linux 直连、Windows 已 admin）。 */
+/** 统一启动守护进程：已有权限直接 spawn 留句柄；无权限走三端统一提权弹窗后后台拉起。 */
+async function launchTunDaemon(exe: string, args: string[]): Promise<{ ok: boolean; error?: string }> {
+  if (isElevated()) return spawnDirect(exe, args)
+  const r = await spawnElevatedDetached(exe, args)
+  if (r.alreadyElevated) return spawnDirect(exe, args)
+  if (!r.ok) return { ok: false, error: r.cancelled ? '用户取消了授权' : (r.error || '提权启动失败') }
+  return { ok: true }
+}
+
+/** 直接 spawn 并保持句柄（已有管理员/root 权限）。 */
 function spawnDirect(exe: string, args: string[]): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => {
     const p = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'] })
@@ -228,27 +247,32 @@ function spawnDirect(exe: string, args: string[]): Promise<{ ok: boolean; error?
   })
 }
 
-/** 检查 TUN 内网地址是否已出现在某张网络接口上（虚拟网卡创建成功的判据）。 */
-function tunAddressPresent(): Promise<boolean> {
+/** 判断现有 TUN 网卡是否为本软件创建（我方接口名 + 我方内网地址同时命中才算）。 */
+function oursAdapterPresent(): Promise<boolean> {
   return new Promise((resolve) => {
-    const { execFile, exec } = require('node:child_process') as typeof import('node:child_process')
     const addr = TUN_INET4.split('/')[0]
     const done = (ok: boolean) => resolve(ok)
     if (process.platform === 'win32') {
-      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => done(!err && stdout.includes(addr)))
+      const { execFile } = require('node:child_process') as typeof import('node:child_process')
+      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
+        if (err) return done(false)
+        done(stdout.includes(TUN_IF_NAME) && stdout.includes(addr))
+      })
     } else if (process.platform === 'darwin') {
-      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(addr)))
+      const { exec } = require('node:child_process') as typeof import('node:child_process')
+      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(addr)))
     } else {
-      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(addr)))
+      const { exec } = require('node:child_process') as typeof import('node:child_process')
+      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(addr)))
     }
   })
 }
 
-/** 轮询等待 TUN 网卡创建，超时（ms）内未出现地址则判定失败。 */
+/** 轮询等待 TUN 网卡创建，超时（ms）内未出现我方地址则判定失败。 */
 async function waitTunUp(timeoutMs: number): Promise<boolean> {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
-    if (await tunAddressPresent()) return true
+    if (await oursAdapterPresent()) return true
     await new Promise((r) => setTimeout(r, 300))
   }
   return false
@@ -277,7 +301,7 @@ function waitProcExit(p: ChildProcess | null, ms: number): Promise<void> {
 /** 停止 TUN 代理：kill sing-box 并校验进程退出（Windows taskkill 后轮询，Unix 等退出事件兜底 SIGKILL）。
  *  归属守卫：仅当我方持有进程句柄，或我方 TUN 网卡地址仍在接口上时才清理；否则视为第三方程序，跳过不杀。 */
 export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
-  const oursRunning = !!tunProc || await tunAddressPresent()
+  const oursRunning = !!tunProc || await oursAdapterPresent()
   if (!oursRunning) {
     tunProc = null
     if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
