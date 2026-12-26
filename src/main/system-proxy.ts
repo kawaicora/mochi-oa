@@ -8,7 +8,7 @@
  */
 import { exec } from 'node:child_process'
 import { promisify } from 'node:util'
-import { startLocalForward, stopLocalForward } from './local-proxy'
+import { startLocalForward, stopLocalForward, getLocalPort } from './local-proxy'
 import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
 
 const execAsync = promisify(exec)
@@ -47,6 +47,30 @@ async function restoreWinReg(b: { enable: number; server: string; autoConfig: st
     if (b.autoConfig) await execAsync(`reg add "${REG_BASE}" /v AutoConfigURL /t REG_SZ /d "${b.autoConfig}" /f`)
     console.log(`[system-proxy] 注册表已还原：ProxyEnable=${b.enable} ProxyServer=${b.server}`)
   } catch (e) { console.error('[system-proxy] 注册表还原失败', e) }
+}
+
+/** 回读注册表当前代理开关与服务器（清除后校验用） */
+async function readWinProxyState(): Promise<{ enable: number; server: string }> {
+  try {
+    const { stdout } = await execAsync(`reg query "${REG_BASE}" /v ProxyEnable & reg query "${REG_BASE}" /v ProxyServer`)
+    const get = (name: string): string => {
+      const m = stdout.match(new RegExp(name + '\\s+REG_(?:SZ|DWORD)\\s+(.+)', 'i'))
+      return m ? m[1].trim() : ''
+    }
+    return { enable: Number(get('ProxyEnable')) || 0, server: get('ProxyServer') }
+  } catch { return { enable: 0, server: '' } }
+}
+
+/** 清除后回读校验：ProxyEnable=0 且 ProxyServer 为空；短暂重试，确认无残留代理。 */
+async function verifyWinProxyCleared(): Promise<boolean> {
+  for (let i = 0; i < 3; i++) {
+    const s = await readWinProxyState()
+    if (s.enable === 0 && !s.server) return true
+    await new Promise((r) => setTimeout(r, 200))
+  }
+  const s = await readWinProxyState()
+  console.error(`[system-proxy] 清除校验未通过：ProxyEnable=${s.enable} ProxyServer=${s.server}`)
+  return false
 }
 
 /** 设置系统 HTTP 代理。Windows 用注册表+cmdkey；macOS/Linux 用命令行。三步验证：远端账密 → 起中间商 → 经中间商复测 → 写系统代理。 */
@@ -127,23 +151,92 @@ export async function setSystemProxy(t: ProxyTarget): Promise<{ ok: boolean; err
   }
 }
 
-/** 断开系统代理（恢复直连 + 清凭据 + 还原 ProxyServer 原值）。 */
-export async function clearSystemProxy(t?: { host?: string; port?: number }): Promise<{ ok: boolean; error?: string }> {
+/** 解析 host:port（IPv4/主机名 + 端口）。 */
+function splitHostPort(s: string): { host: string; port: string } {
+  const v = (s || '').trim()
+  const i = v.lastIndexOf(':')
+  return i < 0 ? { host: v, port: '' } : { host: v.slice(0, i), port: v.slice(i + 1) }
+}
+
+/** 判断给定 host:port 是否指向我方本地中间商（IP 与端口两项都必须匹配，缺一不可）。 */
+function isLocalOurs(host: string, port: string, localPort: number): boolean {
+  const h = (host || '').trim().toLowerCase()
+  const p = Number(port)
+  return localPort > 0 && p === localPort && (h === '127.0.0.1' || h === 'localhost')
+}
+
+/** 读取 Linux gsettings 当前代理模式与 HTTP 主机/端口。 */
+async function readLinuxProxy(): Promise<{ mode: string; host: string; port: string }> {
+  const mode = (await execAsync(`gsettings get org.gnome.system.proxy mode`)).stdout.trim()
+  const host = (await execAsync(`gsettings get org.gnome.system.proxy.http host`)).stdout.trim().replace(/^'|'$/g, '')
+  const port = (await execAsync(`gsettings get org.gnome.system.proxy.http port`)).stdout.trim().replace(/^'|'$/g, '')
+  return { mode, host, port }
+}
+
+/** 读取 macOS 指定网络服务当前 Web 代理开关/主机/端口。 */
+async function readMacProxy(svc: string): Promise<{ on: boolean; host: string; port: string }> {
+  const out = await execAsync(`networksetup -getwebproxy "${svc}"`).catch(() => ({ stdout: '' }))
+  return {
+    on: /Enabled: Yes/i.test(out.stdout),
+    host: (out.stdout.match(/Server:\s*(.+)/i)?.[1] || '').trim(),
+    port: (out.stdout.match(/Port:\s*(.+)/i)?.[1] || '').trim()
+  }
+}
+
+/**
+ * 断开系统代理（恢复直连 + 清凭据 + 还原 ProxyServer 原值）。
+ * 清理前先判断当前代理是否指向我方：只清理我方写入的本地中间商（或 macOS 直连远端），
+ * 第三方程序（Clash/V2Ray 等）设置的代理一律保留不动。清除后回读校验，确认我方代理真正关闭。
+ */
+export async function clearSystemProxy(t?: { host?: string; port?: number }): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
+  const oursLocalPort = getLocalPort()
+
   if (process.platform !== 'win32') {
     try {
       if (process.platform === 'darwin') {
-        // 直连平台：无中间商，仅关闭系统代理
+        // 直连平台：我方系统代理直接指向远端 host:port。
         const { stdout } = await execAsync('networksetup -listallnetworkservices')
         const svc = stdout.split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('*'))[0] || 'Wi-Fi'
+        const cur = await readMacProxy(svc)
+        if (cur.on) {
+          const oursHost = (t?.host || '').trim()
+          const oursPort = String(t?.port || '')
+          const isOurs = oursHost && cur.host === oursHost && String(cur.port) === oursPort
+          if (!isOurs) {
+            console.warn(`[system-proxy] macOS 当前代理 ${cur.host}:${cur.port} 非我方远端 ${oursHost}:${oursPort}，视为第三方保留不清理`)
+            return { ok: true, skipped: true }
+          }
+        }
         await execAsync(`networksetup -setwebproxystate "${svc}" off`)
         await execAsync(`networksetup -setsecurewebproxystate "${svc}" off`)
-      } else {
-        // Linux：停中间商并关闭系统代理
-        stopLocalForward()
-        await execAsync(`gsettings set org.gnome.system.proxy mode 'none'`)
+        const web = await execAsync(`networksetup -getwebproxystate "${svc}"`).catch(() => ({ stdout: '' }))
+        const sec = await execAsync(`networksetup -getsecurewebproxystate "${svc}"`).catch(() => ({ stdout: '' }))
+        const off = (s: string): boolean => /disabled|off/i.test(s)
+        if (off(web.stdout) && off(sec.stdout)) return { ok: true }
+        return { ok: false, error: 'macOS 系统代理未关闭干净' }
       }
-      return { ok: true }
+      // Linux：我方系统代理指向本地中间商。
+      const cur = await readLinuxProxy()
+      if (cur.mode === "'manual'" && !isLocalOurs(cur.host, cur.port, oursLocalPort)) {
+        console.warn(`[system-proxy] Linux 当前代理 ${cur.host}:${cur.port} 非本地中间商 127.0.0.1:${oursLocalPort}，视为第三方(Clash 等)保留不清理`)
+        return { ok: true, skipped: true }
+      }
+      stopLocalForward()
+      await execAsync(`gsettings set org.gnome.system.proxy mode 'none'`)
+      const { stdout } = await execAsync(`gsettings get org.gnome.system.proxy mode`)
+      if (/^'none'/.test(stdout.trim())) return { ok: true }
+      return { ok: false, error: 'Linux 系统代理未关闭干净：' + stdout.trim() }
     } catch (e) { return { ok: false, error: String(e) } }
+  }
+
+  // Windows：先回读当前代理，判断是否我方本地中间商；非我方（含已关闭但残留第三方地址）不动。
+  const cur = await readWinProxyState()
+  const { host: ch, port: cp } = splitHostPort(cur.server)
+  const thirdParty = cur.enable !== 0 && !isLocalOurs(ch, cp, oursLocalPort)
+  const staleForeign = cur.enable === 0 && cur.server && !isLocalOurs(ch, cp, oursLocalPort)
+  if (thirdParty || staleForeign) {
+    console.warn(`[system-proxy] 当前系统代理 ${cur.server}（ProxyEnable=${cur.enable}）非本地中间商 127.0.0.1:${oursLocalPort}，视为第三方(Clash 等)保留不清理`)
+    return { ok: true, skipped: true }
   }
   try {
     stopLocalForward()
@@ -151,7 +244,10 @@ export async function clearSystemProxy(t?: { host?: string; port?: number }): Pr
     // 清掉 ProxyServer 残留地址（用户曾发现 ProxyEnable=0 但 ProxyServer 残留导致重启后异常）
     await execAsync(`reg add "${REG_BASE}" /v ProxyServer /t REG_SZ /d "" /f`)
     await execAsync(`reg add "${REG_BASE}" /v AutoConfigURL /t REG_SZ /d "" /f`)
-    console.log('[system-proxy] 已断开并清空 ProxyServer/AutoConfigURL 残留')
+    // 回读校验：确认开关已关、无残留服务器地址
+    const cleared = await verifyWinProxyCleared()
+    if (!cleared) return { ok: false, error: '系统代理未清除干净，注册表仍有残留代理' }
+    console.log('[system-proxy] 已断开并清空 ProxyServer/AutoConfigURL 残留，校验通过')
     return { ok: true }
   } catch (e) {
     console.error('[system-proxy] 断开失败', e)
