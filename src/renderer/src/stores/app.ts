@@ -690,8 +690,9 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
-    // 先清掉可能残留的另一模式链路（TUN 进程 / 系统代理），避免双链路并存
+    // 先清掉可能残留的另一模式链路（TUN 进程 / 系统代理），避免双链路并存或旧系统代理残留
     await window.pantry.tunProxyClear()
+    await window.pantry.systemProxyClear(toPlain({ host: target.host, port: target.port }))
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
       : await window.pantry.systemProxySet(toPlain(target))

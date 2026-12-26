@@ -13,6 +13,7 @@ import os from 'node:os'
 import { app } from 'electron'
 import { startLocalForward, stopLocalForward } from './local-proxy'
 import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
+import { clearSystemProxy } from './system-proxy'
 
 export interface TunTarget { host: string; port: number; username?: string; password?: string }
 
@@ -21,6 +22,9 @@ let tunConfigPath = ''
 let tunExePath = ''
 
 const SING_VERSION = '1.14.3'
+/** TUN 虚拟网卡内网地址（校验网卡是否创建以此地址是否出现在接口上为准）。 */
+const TUN_INET4 = '172.19.0.1/30'
+const TUN_IF_NAME = 'mochi-tun'
 
 /**
  * 资源根目录口径（与 branding.ts / remote-input.ts 一致）：
@@ -79,7 +83,7 @@ function resolveSingBox(): string | null {
  *  Windows/Linux：出站挂本地中间商（无鉴权，认证在中间商层完成）。
  *  macOS：系统/出站支持账密直连，跳过中间商，出站直连远端带账密。 */
 function buildConfig(remote: TunTarget, local: { host: string; port: number } | null): string {
-  const tunAddr = ['172.19.0.1/30']
+  const tunAddr = [TUN_INET4]
   const relayOutbound = local
     ? { type: 'http', tag: 'proxy', server: local.host, server_port: local.port }
     : {
@@ -89,7 +93,7 @@ function buildConfig(remote: TunTarget, local: { host: string; port: number } | 
   return JSON.stringify({
     log: { level: 'info' },
     inbounds: [
-      { type: 'tun', tag: 'tun-in', address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
+      { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
     ],
     outbounds: [relayOutbound, { type: 'direct', tag: 'direct' }],
     route: { final: 'proxy', auto_detect_interface: true }
@@ -141,25 +145,36 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   // Linux 需可执行位
   if (process.platform !== 'win32') { try { chmodSync(exe, 0o755) } catch { /* ignore */ } }
 
+  let started: { ok: boolean; error?: string }
   try {
     if (process.platform === 'win32') {
-      const elevated = await spawnElevatedWindows(exe, ['run', '-c', tunConfigPath])
-      if (!elevated.ok) stopLocalForward()
-      return elevated
+      started = await spawnElevatedWindows(exe, ['run', '-c', tunConfigPath])
+    } else if (process.platform === 'darwin') {
+      started = await spawnElevatedMac(exe, ['run', '-c', tunConfigPath])
+    } else {
+      // Linux：直接 spawn；若无 root 权限，TUN 网卡创建失败会立即报错
+      started = await spawnDirect(exe, ['run', '-c', tunConfigPath])
     }
-    if (process.platform === 'darwin') {
-      const mac = await spawnElevatedMac(exe, ['run', '-c', tunConfigPath])
-      if (!mac.ok) stopLocalForward()
-      return mac
-    }
-    // Linux：直接 spawn；若无 root 权限，TUN 网卡创建失败会立即报错
-    const direct = await spawnDirect(exe, ['run', '-c', tunConfigPath])
-    if (!direct.ok) stopLocalForward()
-    return direct
   } catch (e) {
     stopLocalForward()
     return { ok: false, error: String(e) }
   }
+  if (!started.ok) {
+    stopLocalForward()
+    return started
+  }
+
+  // 必须确认 TUN 虚拟网卡已真正创建（Windows/macOS 同口径）：在接口上等待 TUN 内网地址出现。
+  const up = await waitTunUp(4000)
+  if (!up) {
+    await stopTunProxy()
+    stopLocalForward()
+    return { ok: false, error: 'TUN 虚拟网卡未创建（需管理员/root 权限或 wintun 驱动），已回滚' }
+  }
+
+  // TUN 接管全流量：清掉本机可能残留的我方系统 HTTP 代理（第三方代理由系统代理守卫保留不动）。
+  await clearSystemProxy().catch(() => {})
+  return started
 }
 
 /** Windows：若当前非 elevated，用 Start-Process -Verb RunAs 提权（UAC）；否则直接 spawn。 */
@@ -208,23 +223,98 @@ function spawnDirect(exe: string, args: string[]): Promise<{ ok: boolean; error?
       tunProc = p
       console.log('[tun] sing-box TUN 已启动 pid=' + p.pid)
       resolve({ ok: true })
-    }, 1500)
+    }, 2000)
     p.once('exit', () => { if (tunProc === p) tunProc = null })
   })
 }
 
-/** 停止 TUN 代理：kill sing-box（Windows 用 taskkill，含提权启动的无句柄进程）。 */
-export async function stopTunProxy(): Promise<{ ok: boolean; error?: string }> {
+/** 检查 TUN 内网地址是否已出现在某张网络接口上（虚拟网卡创建成功的判据）。 */
+function tunAddressPresent(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const { execFile, exec } = require('node:child_process') as typeof import('node:child_process')
+    const addr = TUN_INET4.split('/')[0]
+    const done = (ok: boolean) => resolve(ok)
+    if (process.platform === 'win32') {
+      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => done(!err && stdout.includes(addr)))
+    } else if (process.platform === 'darwin') {
+      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(addr)))
+    } else {
+      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(addr)))
+    }
+  })
+}
+
+/** 轮询等待 TUN 网卡创建，超时（ms）内未出现地址则判定失败。 */
+async function waitTunUp(timeoutMs: number): Promise<boolean> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (await tunAddressPresent()) return true
+    await new Promise((r) => setTimeout(r, 300))
+  }
+  return false
+}
+
+/** Windows：检查 sing-box.exe 是否仍在运行（TUN 网卡随进程退出释放）。 */
+function winSingBoxRunning(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const { execFile } = require('node:child_process') as typeof import('node:child_process')
+    execFile('tasklist', ['/IM', 'sing-box.exe', '/FO', 'CSV'], (err, stdout) => {
+      if (err) return resolve(false)
+      resolve(/sing-box\.exe/i.test(stdout))
+    })
+  })
+}
+
+/** Unix：等待子进程退出，超时则不再等待。 */
+function waitProcExit(p: ChildProcess | null, ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (!p) return resolve()
+    const timer = setTimeout(() => resolve(), ms)
+    p.once('exit', () => { clearTimeout(timer); resolve() })
+  })
+}
+
+/** 停止 TUN 代理：kill sing-box 并校验进程退出（Windows taskkill 后轮询，Unix 等退出事件兜底 SIGKILL）。
+ *  归属守卫：仅当我方持有进程句柄，或我方 TUN 网卡地址仍在接口上时才清理；否则视为第三方程序，跳过不杀。 */
+export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
+  const oursRunning = !!tunProc || await tunAddressPresent()
+  if (!oursRunning) {
+    tunProc = null
+    if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
+    console.log('[tun] 未检测到我方 TUN 网卡/进程，跳过清理（保留第三方代理）')
+    return { ok: true, skipped: true }
+  }
   try {
     if (process.platform === 'win32') {
       const { execFile } = require('node:child_process') as typeof import('node:child_process')
-      await new Promise<void>((res) => { execFile('taskkill', ['/IM', 'sing-box.exe', '/F'], () => res()) })
-    } else {
-      tunProc?.kill('SIGTERM')
+      const kill = () => new Promise<void>((res) => { execFile('taskkill', ['/IM', 'sing-box.exe', '/F'], () => res()) })
+      await kill()
+      // 轮询等待进程退出，最多 ~1.6s；仍存活则再强杀一次
+      for (let i = 0; i < 8; i++) {
+        if (!(await winSingBoxRunning())) break
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      if (await winSingBoxRunning()) {
+        await kill()
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      const still = await winSingBoxRunning()
+      tunProc = null
+      if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
+      if (still) { console.error('[tun] sing-box 进程仍在运行，TUN 网卡可能未释放') ; return { ok: false, error: 'sing-box 进程仍在运行，TUN 网卡可能未释放' } }
+      console.log('[tun] 已停止 TUN 代理，进程已退出')
+      return { ok: true }
+    }
+    const p = tunProc
+    if (p) {
+      p.kill('SIGTERM')
+      await waitProcExit(p, 1000)
+      if (p.exitCode === null) p.kill('SIGKILL')
+      await waitProcExit(p, 500)
     }
     tunProc = null
     if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
-    console.log('[tun] 已停止 TUN 代理')
+    console.log('[tun] 已停止 TUN 代理，进程已退出')
     return { ok: true }
   } catch (e) {
     console.error('[tun] 停止失败', e)

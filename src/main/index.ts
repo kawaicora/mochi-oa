@@ -6,6 +6,7 @@ import { registerServerIpcHandlers } from './server-ipc'
 import { registerPermissionHandlers } from './permissions'
 import { remoteInputStart, remoteInputDispatch, remoteInputStop, remoteInputReleaseStuck, remoteInputShutdown, remoteInputListDisplays, remoteInputSwitchDisplay, remoteInputActiveDisplay } from './remote-input'
 import { clearSystemProxy } from './system-proxy'
+import { stopTunProxy } from './tun-proxy'
 import { IpcChannels, IpcEvents, type NotifTarget } from '../shared/ipc'
 import { hotkey } from './hotkey'
 import { loadHotkeyConfig, saveHotkeyConfig, detectInternalConflicts } from './hotkey-config'
@@ -98,6 +99,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null
 let trayEnabled = false
 let isQuitting = false
+let shuttingDown = false
 
 // 单实例锁：避免重复启动（用户数据隔离靠 PANTRY_USER_DATA 环境变量）
 // Windows 通知中心需 AppUserModelID 才能显示系统通知（远程控制/来电/闹钟等），必须在创建窗口前设置
@@ -389,11 +391,19 @@ app.whenReady().then(() => {
   })
 })
 
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
+  if (shuttingDown) return
+  // 退出前必须先收尾代理链路：先停 TUN（释放虚拟网卡/进程），再清系统代理并回读校验，
+  // 避免进程退出后残留失效代理或 TUN 网卡导致离线。异步清理完成后再真正退出。
+  e.preventDefault()
+  shuttingDown = true
   isQuitting = true
-  // 退出前清理系统代理（停本地转发 + 注册表还原），避免残留失效代理导致用户离线
-  void clearSystemProxy().catch(() => {})
-  remoteInputShutdown()
+  void (async () => {
+    try { await stopTunProxy() } catch (err) { console.error('[quit] 停止 TUN 失败', err) }
+    try { await clearSystemProxy() } catch (err) { console.error('[quit] 清理系统代理失败', err) }
+    remoteInputShutdown()
+    app.quit()
+  })()
 })
 
 app.on('window-all-closed', () => {
