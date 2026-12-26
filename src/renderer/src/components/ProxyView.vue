@@ -169,9 +169,12 @@ async function setProxy(r: ProxyReq): Promise<void> {
   if (!r.account) return
   const mode = proxyMode.value
   try {
-    // 切换模式前先清掉可能残留的另一模式链路（TUN 进程 / 系统代理 / 中间商），避免双链路并存或残留旧端口
-    await window.pantry.tunProxyClear()
-    await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
+    // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
+    // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
+    if (mode === 'proxy') {
+      await window.pantry.tunProxyClear()
+      await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
+    }
     const target = { host: r.account.host, port: r.account.port, username: r.account.username || '', password: r.account.password || '' }
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
@@ -186,6 +189,20 @@ async function setProxy(r: ProxyReq): Promise<void> {
       console.log('[代理] 已开启', mode === 'tun' ? 'TUN(sing-box) 全局代理' : '系统纯代理', r.account.host + ':' + r.account.port)
     } else alert('设置' + (mode === 'tun' ? 'TUN' : '代理') + '失败：' + (ack.error || ''))
   } catch (e) { console.error('[代理] 设置失败', e); alert('设置代理异常') }
+}
+/** 已连接状态下切换连接模式：走与自动连接同一套归属判断/创建流程；失败回退选择。 */
+async function onModeChange(): Promise<void> {
+  if (!proxyOn.value) return // 未连接：模式选择留待设置代理时生效
+  const mode = proxyMode.value
+  const revert = (): void => { proxyMode.value = mode === 'tun' ? 'proxy' : 'tun' }
+  try {
+    const ok = await app.switchProxyMode(mode)
+    if (!ok) { revert(); alert('切换' + (mode === 'tun' ? 'TUN' : '代理') + '失败') }
+  } catch (e) {
+    revert()
+    console.error('[代理] 切换模式异常', e)
+    alert('切换模式异常')
+  }
 }
 async function clearProxy(): Promise<void> {
   try {
@@ -248,6 +265,11 @@ onMounted(async () => {
   await app.ensureAutoProxy()
   proxyOn.value = !!localStorage.getItem('mochi:proxyActive')
   refreshActiveExpiry()
+  // 恢复上次连接模式（纯代理 / TUN），与本地存储记录一致
+  try {
+    const saved = localStorage.getItem('mochi:proxyActive')
+    if (saved && (JSON.parse(saved) as { mode?: string }).mode === 'tun') proxyMode.value = 'tun'
+  } catch { /* ignore */ }
   // 深链：若来自消息卡片，切到对应 tab 并高亮
   if (proxyDeepLinkId.value) {
     const id = proxyDeepLinkId.value
@@ -328,8 +350,8 @@ onUnmounted(() => {
           </div>
           <div class="pv-mode">
             <span class="pv-mode-t">连接模式：</span>
-            <label><input type="radio" :value="'proxy'" v-model="proxyMode" /> 纯代理</label>
-            <label><input type="radio" :value="'tun'" v-model="proxyMode" /> TUN（sing-box 全局，含 UDP）</label>
+            <label><input type="radio" :value="'proxy'" v-model="proxyMode" @change="onModeChange" /> 纯代理</label>
+            <label><input type="radio" :value="'tun'" v-model="proxyMode" @change="onModeChange" /> TUN（sing-box 全局，含 UDP）</label>
             <span v-if="proxyOn" class="pv-mode-on">当前：{{ proxyMode === 'tun' ? 'TUN 全局' : '系统纯代理' }}</span>
           </div>
           <div class="pv-acc-btns">

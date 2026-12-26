@@ -690,9 +690,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
-    // 先清掉可能残留的另一模式链路（TUN 进程 / 系统代理），避免双链路并存或旧系统代理残留
-    await window.pantry.tunProxyClear()
-    await window.pantry.systemProxyClear(toPlain({ host: target.host, port: target.port }))
+    // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
+    // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
+    if (mode === 'proxy') {
+      await window.pantry.tunProxyClear()
+      await window.pantry.systemProxyClear(toPlain({ host: target.host, port: target.port }))
+    }
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
       : await window.pantry.systemProxySet(toPlain(target))
@@ -737,6 +740,16 @@ export const useAppStore = defineStore('app', () => {
       await applyProxyTarget(saved, saved.mode === 'tun' ? 'tun' : 'proxy')
       return
     }
+  }
+
+  /** 已连接状态下切换连接模式（纯代理 ↔ TUN）：复用本地已存凭据，走与自动连接同一套归属判断/创建流程。 */
+  async function switchProxyMode(mode: 'proxy' | 'tun'): Promise<boolean> {
+    const saved = readStoredProxy()
+    if (!saved) return false
+    return applyProxyTarget(
+      { host: saved.host, port: saved.port, username: saved.username || '', password: saved.password || '', expiresAt: saved.expiresAt },
+      mode
+    )
   }
 
   async function bootstrap(): Promise<void> {
@@ -1786,6 +1799,7 @@ export const useAppStore = defineStore('app', () => {
     failUpload,
     bootstrap,
     ensureAutoProxy,
+    switchProxyMode,
     refreshCompanies,
     refreshDepartments,
     refreshMembers,
