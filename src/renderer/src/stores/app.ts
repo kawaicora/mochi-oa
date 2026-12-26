@@ -552,9 +552,9 @@ export const useAppStore = defineStore('app', () => {
   // 业务通知（proxy/attendance 审批推送）→ 弹窗 + 消息铃声
   window.pantry.onCompanyNotified((d) => {
     try {
-      const p = (d ?? {}) as { title?: string; body?: string; requestId?: number; type?: string; companyId?: number; account?: { host?: string; port?: number; username?: string; password?: string; expiresAt?: string } }
+      const p = (d ?? {}) as { title?: string; body?: string; requestId?: number; type?: string; companyId?: number; account?: (ProxyAccountView & { expiresAt?: string }) }
       // 上网申请审批通过：自动创建中间商并接入新账号（凭据不展示到界面）
-      if (p.type === 'proxy_request_approved') void ensureAutoProxy(p.account ? { host: p.account.host || '', port: Number(p.account.port) || 0, username: p.account.username || '', password: p.account.password || '', expiresAt: p.account.expiresAt } : undefined)
+      if (p.type === 'proxy_request_approved') void ensureAutoProxy(p.account ?? undefined)
       const cid = p.companyId ?? activeCompanyId.value
       void notifyEvent({
         kind: 'company',
@@ -666,13 +666,34 @@ export const useAppStore = defineStore('app', () => {
   }
 
   // ─── 出网代理：本地中间商（无鉴权转发）自动创建并连接，账号密码只用于自动配置，不在界面展示 ───
+  type ProxyProtocol = 'http' | 'socks5'
+  interface ProxyAccountView {
+    host: string
+    port: number
+    username: string
+    password?: string | null
+    type?: ProxyProtocol
+    httpPort?: number
+    socks5Port?: number
+  }
   interface ProxyActiveRecord {
     mode: 'proxy' | 'tun'
     host: string
     port: number
     username: string
     password: string
+    type?: ProxyProtocol
     expiresAt?: string
+  }
+
+  /** 按连接模式解析出站目标：TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP（系统代理不支持 SOCKS5）。 */
+  function resolveProxyTarget(acc: ProxyAccountView, mode: 'proxy' | 'tun', expiresAt?: string) {
+    const password = acc.password || ''
+    if (mode === 'tun') {
+      const port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
+      return { host: acc.host, port, username: acc.username, password, type: 'socks5' as ProxyProtocol, expiresAt: expiresAt || '' }
+    }
+    return { host: acc.host, port: acc.port, username: acc.username, password, type: 'http' as ProxyProtocol, expiresAt: expiresAt || '' }
   }
 
   function readStoredProxy(): ProxyActiveRecord | null {
@@ -689,7 +710,7 @@ export const useAppStore = defineStore('app', () => {
     } catch { return null }
   }
 
-  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
+  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; type?: ProxyProtocol; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
     // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
     // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
     if (mode === 'proxy') {
@@ -701,7 +722,7 @@ export const useAppStore = defineStore('app', () => {
       : await window.pantry.systemProxySet(toPlain(target))
     if (ack.ok) {
       try {
-        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, expiresAt: target.expiresAt || '' }))
+        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, expiresAt: target.expiresAt || '' }))
       } catch { /* ignore */ }
       console.log('[proxy] 中间商代理已自动连接', target.host + ':' + target.port)
       return true
@@ -713,23 +734,23 @@ export const useAppStore = defineStore('app', () => {
   /** 自动创建本地中间商并接入本人已开通且未过期的代理账号；凭据不展示到界面。
    *  有效期以服务端最新 expiresAt 为准（续期叠加后时间顺延，本地缓存可能滞后）；
    *  通知随附账号凭据时直接接入，否则回拉列表；离线时用本地未过期记录兜底重连。 */
-  async function ensureAutoProxy(hint?: { host: string; port: number; username: string; password: string; expiresAt?: string }): Promise<void> {
+  async function ensureAutoProxy(hint?: ProxyAccountView & { expiresAt?: string }): Promise<void> {
     if (!activeCompanyId.value) return
     // 0) 审批通知随附账号凭据：直接写入本地中间商并接入，无需再回拉列表
     if (hint && hint.host && hint.port) {
-      await applyProxyTarget({ host: hint.host, port: hint.port, username: hint.username || '', password: hint.password || '', expiresAt: hint.expiresAt }, 'proxy')
+      await applyProxyTarget(resolveProxyTarget(hint, 'proxy', hint.expiresAt), 'proxy')
       return
     }
     // 1) 优先拉服务端本人申请，找 approved 未过期账号自动接入（含续期叠加后的最新到期时间）
     const ack = await window.pantry.serverProxyList({ companyId: activeCompanyId.value, mine: true })
     if (ack.ok) {
-      const reqs = (ack.data as { requests?: Array<{ status: string; expiresAt?: string; account?: { host: string; port: number; username: string; password?: string } | null }> } | undefined)?.requests ?? []
+      const reqs = (ack.data as { requests?: Array<{ status: string; expiresAt?: string; account?: ProxyAccountView | null }> } | undefined)?.requests ?? []
       for (const r of reqs) {
         if (r.status !== 'approved' || !r.account) continue
         const acc = r.account
         if (!acc.host || !acc.port) continue
         if (r.expiresAt && new Date(r.expiresAt).getTime() < Date.now()) continue
-        await applyProxyTarget({ host: acc.host, port: acc.port, username: acc.username || '', password: acc.password || '', expiresAt: r.expiresAt }, 'proxy')
+        await applyProxyTarget(resolveProxyTarget(acc, 'proxy', r.expiresAt), 'proxy')
         return
       }
       return
