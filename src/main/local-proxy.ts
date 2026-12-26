@@ -6,6 +6,13 @@
 import http from 'node:http'
 import net from 'node:net'
 
+/** 剥离响应首段里的 Proxy-Authenticate 质询头，避免浏览器据此弹出代理认证框。 */
+function stripProxyAuthHeader(chunk: Buffer | string): Buffer {
+  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+  const cleaned = text.replace(/^proxy-authenticate:.*\r?\n/im, '')
+  return Buffer.from(cleaned, 'utf8')
+}
+
 let localServer: http.Server | null = null
 let localPort = 0
 
@@ -46,29 +53,28 @@ export async function startLocalForward(remoteHost: string, remotePort: number, 
     req.pipe(proxyReq)
   })
 
-  server.on('connect', (req, clientSocket, head) => {
-    // CONNECT：连远端代理，发 CONNECT + Proxy-Authorization，成功后 pipe
+  server.on('connect', (req, clientSocket) => {
+    // CONNECT：连远端代理，发 CONNECT + Proxy-Authorization（认证在本地中间商完成，浏览器不接触凭据）
     const remote = net.connect(remotePort, remoteHost, () => {
       remote.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: ${auth}\r\n\r\n`)
     })
     let responded = false
-    remote.on('data', (chunk) => {
-      if (!responded) {
-        responded = true
-        // 上游 CONNECT 响应 407/失败 → 本地返回 502，不透传认证质询
-        const head = chunk.toString('utf8', 0, Math.min(chunk.length, 256))
-        if (/^HTTP\/1\.[01] 407/.test(head) || /^HTTP\/1\.[01] [45]\d\d/.test(head)) {
-          console.error('[local-proxy] CONNECT 上游失败：', head.split('\r\n')[0])
-          clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
-          clientSocket.end()
-          remote.end()
-          return
-        }
-        clientSocket.write(chunk)
-        if (head.length) remote.write(head)
-        remote.pipe(clientSocket)
-        clientSocket.pipe(remote)
+    remote.once('data', (chunk) => {
+      responded = true
+      const head = chunk.toString('utf8', 0, Math.min(chunk.length, 512))
+      const statusLine = head.split('\r\n')[0] || ''
+      // 上游 407/4xx/5xx → 本地回 502，绝不透传 Proxy-Authenticate 质询给浏览器（避免弹代理认证框）
+      if (/^HTTP\/1\.[01] [45]\d\d/.test(statusLine)) {
+        console.error('[local-proxy] CONNECT 上游失败：', statusLine)
+        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+        clientSocket.end()
+        remote.end()
+        return
       }
+      // 成功响应首段：剥离质询头后再写给浏览器，剩余流量双向 pipe
+      clientSocket.write(stripProxyAuthHeader(chunk))
+      remote.pipe(clientSocket)
+      clientSocket.pipe(remote)
     })
     remote.on('error', (e) => { console.error('[local-proxy] CONNECT 失败', e); clientSocket.end() })
     clientSocket.on('error', (e) => { console.error('[local-proxy] 客户端断开', e); remote.end() })

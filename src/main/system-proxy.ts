@@ -9,10 +9,21 @@
 import { exec } from 'node:child_process'
 import { promisify } from 'node:util'
 import { startLocalForward, stopLocalForward } from './local-proxy'
+import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
 
 const execAsync = promisify(exec)
 
 export interface ProxyTarget { host: string; port: number; username?: string; password?: string }
+
+/**
+ * 当前平台系统代理是否不支持内嵌账号密码、需要本地中间商（无鉴权转发）转发。
+ * - macOS：networksetup 支持 -u/-p 账密，可直连远端，跳过中间商。
+ * - Windows：注册表代理不支持内嵌账密、Chrome 不走凭据管理器，必须中间商。
+ * - Linux：gsettings 代理无账密参数，GUI 应用拿不到凭据，走中间商。
+ */
+export function needsRelayProxy(): boolean {
+  return process.platform !== 'darwin'
+}
 
 const REG_BASE = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'
 
@@ -38,39 +49,64 @@ async function restoreWinReg(b: { enable: number; server: string; autoConfig: st
   } catch (e) { console.error('[system-proxy] 注册表还原失败', e) }
 }
 
-/** 设置系统 HTTP 代理。Windows 用注册表+cmdkey；macOS/Linux 用命令行。 */
+/** 设置系统 HTTP 代理。Windows 用注册表+cmdkey；macOS/Linux 用命令行。三步验证：远端账密 → 起中间商 → 经中间商复测 → 写系统代理。 */
 export async function setSystemProxy(t: ProxyTarget): Promise<{ ok: boolean; error?: string }> {
   const host = (t.host || '').trim()
   const port = Number(t.port)
   if (!host || !port) return { ok: false, error: '代理地址不完整' }
-  if (process.platform !== 'win32') {
+
+  // 第一步：直连远端代理验证账密与连通性，失败则不起中间商、不改系统代理。
+  const remote = await probeRemoteProxy({ host, port, username: t.username, password: t.password })
+  if (!remote.ok) return { ok: false, error: '远端代理验证失败：' + (remote.error || remote.status || '未知错误') }
+  console.log('[system-proxy] 远端代理验证通过', remote.status || '')
+
+  // macOS 系统代理支持账密直连：直接写远端，跳过中间商。
+  if (process.platform === 'darwin') {
     try {
-      if (process.platform === 'darwin') {
-        const { stdout } = await execAsync('networksetup -listallnetworkservices')
-        const svc = stdout.split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('*'))[0] || 'Wi-Fi'
-        const u = t.username ? `-u "${t.username}"` : ''
-        const p = t.password ? `-p "${t.password}"` : ''
-        await execAsync(`networksetup -setwebproxy "${svc}" ${host} ${port} ${u} ${p}`.trim())
-        await execAsync(`networksetup -setsecurewebproxy "${svc}" ${host} ${port} ${u} ${p}`.trim())
-        await execAsync(`networksetup -setwebproxystate "${svc}" on`)
-      } else {
-        await execAsync(`gsettings set org.gnome.system.proxy mode 'manual'`)
-        await execAsync(`gsettings set org.gnome.system.proxy.http host '${host}'`)
-        await execAsync(`gsettings set org.gnome.system.proxy.http port ${port}`)
-        // 环境变量凭据（终端/多数 CLI 应用生效；GUI 应用限制见文件尾注释）
-        const cred = t.username ? `${encodeURIComponent(t.username)}:${encodeURIComponent(t.password || '')}@` : ''
-        console.log(`[system-proxy] Linux: 提示用户设置环境变量 http_proxy=http://${cred}${host}:${port}`)
-      }
+      const { stdout } = await execAsync('networksetup -listallnetworkservices')
+      const svc = stdout.split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('*'))[0] || 'Wi-Fi'
+      const u = t.username ? `-u "${t.username}"` : ''
+      const p = t.password ? `-p "${t.password}"` : ''
+      await execAsync(`networksetup -setwebproxy "${svc}" ${host} ${port} ${u} ${p}`.trim())
+      await execAsync(`networksetup -setsecurewebproxy "${svc}" ${host} ${port} ${u} ${p}`.trim())
+      await execAsync(`networksetup -setwebproxystate "${svc}" on`)
+      console.log(`[system-proxy] macOS 直连远端代理 ${host}:${port}`)
       return { ok: true }
     } catch (e) { return { ok: false, error: String(e) } }
+  }
+
+  // 第二步：起本地无鉴权中间商，系统代理指向本地端口。
+  const localPort = await startLocalForward(host, port, t.username || '', t.password || '')
+
+  // 第三步：经中间商复测可上网，失败回滚中间商，不写系统代理。
+  const local = await probeLocalProxy(localPort)
+  if (!local.ok) {
+    stopLocalForward()
+    return { ok: false, error: '本地中间商出口验证失败：' + (local.error || local.status || '未知错误') }
+  }
+  console.log('[system-proxy] 中间商出口验证通过', local.status || '')
+
+  const localHost = '127.0.0.1'
+  if (process.platform === 'linux') {
+    try {
+      await execAsync(`gsettings set org.gnome.system.proxy mode 'manual'`)
+      await execAsync(`gsettings set org.gnome.system.proxy.http host '${localHost}'`)
+      await execAsync(`gsettings set org.gnome.system.proxy.http port ${localPort}`)
+      await execAsync(`gsettings set org.gnome.system.proxy.https host '${localHost}'`)
+      await execAsync(`gsettings set org.gnome.system.proxy.https port ${localPort}`)
+      console.log(`[system-proxy] Linux 中间商 ${localHost}:${localPort} → 远端 ${host}:${port}`)
+      return { ok: true }
+    } catch (e) {
+      stopLocalForward()
+      return { ok: false, error: String(e) }
+    }
   }
 
   // Windows：备份 → 启动本地转发 → 系统代理指向本地端口 → 失败回滚
   const backup = await backupWinReg()
   console.log(`[system-proxy] 设置前备份：ProxyEnable=${backup.enable} ProxyServer=${backup.server}`)
   try {
-    // 启动本地无鉴权转发代理（认证在本地转发层完成，Chrome 兼容）
-    const localPort = await startLocalForward(host, port, t.username || '', t.password || '')
+    // 中间商 localPort 已在上方按平台启动；系统代理指向本地端口（认证在中间商层完成，Chrome 兼容）
     const localHost = '127.0.0.1'
     await execAsync(`reg add "${REG_BASE}" /v ProxyEnable /t REG_DWORD /d 1 /f`)
     await execAsync(`reg add "${REG_BASE}" /v ProxyServer /t REG_SZ /d "${localHost}:${localPort}" /f`)
@@ -96,11 +132,14 @@ export async function clearSystemProxy(t?: { host?: string; port?: number }): Pr
   if (process.platform !== 'win32') {
     try {
       if (process.platform === 'darwin') {
+        // 直连平台：无中间商，仅关闭系统代理
         const { stdout } = await execAsync('networksetup -listallnetworkservices')
         const svc = stdout.split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('*'))[0] || 'Wi-Fi'
         await execAsync(`networksetup -setwebproxystate "${svc}" off`)
         await execAsync(`networksetup -setsecurewebproxystate "${svc}" off`)
       } else {
+        // Linux：停中间商并关闭系统代理
+        stopLocalForward()
         await execAsync(`gsettings set org.gnome.system.proxy mode 'none'`)
       }
       return { ok: true }

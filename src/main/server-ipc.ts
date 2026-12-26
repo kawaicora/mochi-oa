@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import * as iconv from 'iconv-lite'
-import { setSystemProxy, clearSystemProxy } from './system-proxy'
+import { setSystemProxy, clearSystemProxy, needsRelayProxy } from './system-proxy'
 import { startTunProxy, stopTunProxy } from './tun-proxy'
 import { IpcChannels, IpcEvents, ScreenshotToolbar, type NotifKind } from '../shared/ipc'
 import { serverClient } from './net/server-client'
@@ -748,6 +748,7 @@ export function registerServerIpcHandlers(getMainWindow: () => BrowserWindow | n
   // 系统代理（本地操作）
   ipcMain.handle(IpcChannels.systemProxySet, (_e, target) => setSystemProxy(target as { host: string; port: number; username?: string; password?: string }))
   ipcMain.handle(IpcChannels.systemProxyClear, (_e, target) => clearSystemProxy(target as { host?: string; port?: number } | undefined))
+  ipcMain.handle(IpcChannels.systemProxyNeedsRelay, () => ({ ok: true, data: { needsRelay: needsRelayProxy() } }))
   // TUN 全局代理（sing-box）：需管理员/root，全局接管含 UDP
   ipcMain.handle(IpcChannels.tunProxySet, (_e, target) => startTunProxy(target as { host: string; port: number; username?: string; password?: string }))
   ipcMain.handle(IpcChannels.tunProxyClear, () => stopTunProxy())
