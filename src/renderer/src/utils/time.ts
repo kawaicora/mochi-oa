@@ -53,3 +53,19 @@ export function fmtHuman(iso: string | null | undefined): string {
   if (diffDays === -1) return `明天 ${hm}`
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`
 }
+
+/** 倒计时：到期时间 - 当前时间；剩余为 0 或无效时返回空串。
+ *  格式：≥1 天显示 `X天 HH:mm:ss`，不足 1 天显示 `HH:mm:ss`。 */
+export function fmtCountdown(iso: string | null | undefined, now: number): string {
+  if (!iso) return ''
+  const end = new Date(iso).getTime()
+  if (Number.isNaN(end)) return ''
+  let ms = end - now
+  if (ms <= 0) return ''
+  const day = Math.floor(ms / 86400000); ms -= day * 86400000
+  const h = Math.floor(ms / 3600000); ms -= h * 3600000
+  const m = Math.floor(ms / 60000); ms -= m * 60000
+  const s = Math.floor(ms / 1000)
+  const hm = `${pad(h)}:${pad(m)}:${pad(s)}`
+  return day > 0 ? `${day}天 ${hm}` : hm
+}
