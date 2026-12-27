@@ -12,7 +12,7 @@ import path from 'node:path'
 import { app } from 'electron'
 import { probeRemoteProxy } from './proxy-probe'
 import { clearSystemProxy } from './system-proxy'
-import { isElevated, spawnElevatedDetached, runElevated } from './elevate'
+import { isElevated, spawnElevatedDetached, runElevated, runElevatedCapture } from './elevate'
 
 /** 代理协议：http（明文 HTTP 隧道）| socks5（SOCKS5，TCP+UDP）。 */
 export type ProxyProtocol = 'http' | 'socks5'
@@ -215,7 +215,10 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
     return { ok: true }
   }
   await stopTunProxy() // 仅清理我方残留（归属守卫，不碰第三方）
-  await removeOursAdapter() // 兜底：上次异常退出残留的 wintun 网卡，先删再建，避免同名冲突
+  const leftover = await removeOursAdapter() // 兜底：上次异常退出残留的 wintun 网卡，先删再建，避免同名冲突
+  if (!leftover.ok) {
+    return { ok: false, error: '残留 TUN 网卡未释放，无法创建虚拟网卡' + (leftover.detail ? '：' + leftover.detail : '，请重启电脑后重试') }
+  }
 
   // 第一步：直连远端代理验证账密与连通性，失败则不写 TUN 配置。
   const remote = await probeRemoteProxy(t)
@@ -312,16 +315,22 @@ function spawnDirect(exe: string, args: string[]): Promise<{ ok: boolean; error?
   })
 }
 
+/** Windows：按接口名查询网卡是否存在（Get-NetAdapter 能列出 Disconnected 媒体断开的适配器，比 netsh show addresses 可靠）。 */
+function winAdapterByName(name: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const ps = `Get-NetAdapter -Name '${name}' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name`
+    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true }, (err, stdout) => {
+      resolve(!err && stdout.trim() !== '')
+    })
+  })
+}
+
 /** 仅按我方专属接口名检测 TUN 网卡是否存在（不要求地址，兼容残留地址已丢失的场景）。 */
 function adapterNamePresent(): Promise<boolean> {
   return new Promise((resolve) => {
     const done = (ok: boolean) => resolve(ok)
     if (process.platform === 'win32') {
-      const { execFile } = require('node:child_process') as typeof import('node:child_process')
-      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
-        if (err) return done(false)
-        done(stdout.includes(TUN_IF_NAME))
-      })
+      winAdapterByName(TUN_IF_NAME).then(done)
     } else if (process.platform === 'darwin') {
       const { exec } = require('node:child_process') as typeof import('node:child_process')
       exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME)))
@@ -332,24 +341,44 @@ function adapterNamePresent(): Promise<boolean> {
   })
 }
 
-/** 删除我方残留 TUN 网卡（归属守卫：仅我方接口名）。删除后轮询等待消失。
- *  用于上次进程异常退出、wintun 网卡未释放、本次同名创建报 "Cannot create a file when that file already exists" 的场景。 */
-async function removeOursAdapter(): Promise<void> {
+/** 删除我方残留 TUN 网卡（归属守卫：仅我方接口名）。
+ *  分层清理：杀残留进程 → Remove-NetAdapter → PnP 卸载孤儿设备 → netsh 兜底；回传真实报错。
+ *  返回 ok=false 表示网卡仍残留，调用方应阻断启动，避免复用断开的旧设备误判就绪。 */
+async function removeOursAdapter(): Promise<{ ok: boolean; detail: string }> {
   const present = await adapterNamePresent()
-  if (!present) return
+  if (!present) return { ok: true, detail: '' }
   console.log('[tun] 检测到残留 TUN 网卡，先删除后重建：' + TUN_IF_NAME)
+
+  let detail = ''
   if (process.platform === 'win32') {
-    const ps = `Remove-NetAdapter -Name '${TUN_IF_NAME}' -Confirm:$false -ErrorAction SilentlyContinue`
-    await runElevated(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps]).catch(() => {})
+    const addr = TUN_INET4.split('/')[0]
+    const ps = [
+      `$name = '${TUN_IF_NAME}'`,
+      `taskkill /F /IM sing-box.exe 2>$null`,
+      `$errs = @()`,
+      `try { Disable-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop } catch { $errs += $_.Exception.Message }`,
+      `netsh interface set interface name="$name" admin=disable 2>$null`,
+      `netsh interface ip delete address name="$name" addr=${addr} 2>$null`,
+      `$target = Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -eq $name }`,
+      `$target | ForEach-Object { try { pnputil /remove-device "$($_.InstanceId)" 2>$null } catch { $errs += $_.Exception.Message } }`,
+      `if (-not $target) { $errs += 'PnP 未匹配到网卡；现有 Net 设备: ' + ((Get-PnpDevice -Class Net | ForEach-Object FriendlyName) -join ',') }`,
+      `if ($errs.Count) { $errs -join ' | ' }`
+    ].join('; ')
+    const r = await runElevatedCapture(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps])
+    detail = (r.stderr || r.stdout || r.error || '').trim().slice(0, 300)
+    if (!r.ok && !detail) detail = `清理命令退出码 ${r.exitCode ?? '未知'}`
   } else if (process.platform === 'linux') {
-    await runElevated(['ip', 'link', 'del', TUN_IF_NAME]).catch(() => {})
+    const r = await runElevated(['ip', 'link', 'del', TUN_IF_NAME]).catch(() => ({ ok: false, error: 'ip link del 失败' }))
+    detail = r.error || ''
   }
+
   // 轮询等待网卡消失，最多 ~3s
   for (let i = 0; i < 10; i++) {
     await new Promise((r) => setTimeout(r, 300))
-    if (!(await adapterNamePresent())) { console.log('[tun] 残留网卡已删除'); return }
+    if (!(await adapterNamePresent())) { console.log('[tun] 残留网卡已删除'); return { ok: true, detail: '' } }
   }
-  console.warn('[tun] 残留网卡未能完全删除，重启后生效')
+  console.warn('[tun] 残留网卡未能完全删除', detail)
+  return { ok: false, detail }
 }
 
 /** 判断现有 TUN 网卡是否为本软件创建（我方接口名 + 我方内网地址同时命中才算）。 */
@@ -358,10 +387,13 @@ function oursAdapterPresent(): Promise<boolean> {
     const addr = TUN_INET4.split('/')[0]
     const done = (ok: boolean) => resolve(ok)
     if (process.platform === 'win32') {
-      const { execFile } = require('node:child_process') as typeof import('node:child_process')
-      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
-        if (err) return done(false)
-        done(stdout.includes(TUN_IF_NAME) && stdout.includes(addr))
+      winAdapterByName(TUN_IF_NAME).then((byName) => {
+        if (!byName) return done(false)
+        const { execFile } = require('node:child_process') as typeof import('node:child_process')
+        execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
+          if (err) return done(false)
+          done(stdout.includes(TUN_IF_NAME) && stdout.includes(addr))
+        })
       })
     } else if (process.platform === 'darwin') {
       const { exec } = require('node:child_process') as typeof import('node:child_process')
@@ -373,11 +405,14 @@ function oursAdapterPresent(): Promise<boolean> {
   })
 }
 
-/** 轮询等待 TUN 网卡创建，超时（ms）内未出现我方地址则判定失败。 */
+/** 轮询等待 TUN 网卡创建，超时（ms）内未出现我方地址则判定失败。
+ *  除网卡地址外，还要求 sing-box 进程存活（提权 detach 场景用 tasklist 校验），避免残留旧网卡被误判为就绪。 */
 async function waitTunUp(timeoutMs: number): Promise<boolean> {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
-    if (await oursAdapterPresent()) return true
+    const up = await oursAdapterPresent()
+    const alive = !!tunProc || (process.platform === 'win32' && await winSingBoxRunning())
+    if (up && alive) return true
     await new Promise((r) => setTimeout(r, 300))
   }
   return false
