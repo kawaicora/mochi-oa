@@ -48,6 +48,7 @@ const server = useServerStore()
 const companyId = computed(() => app.activeCompanyId)
 const isAdmin = computed(() => app.isAdmin)
 const meId = computed(() => server.state.userId ?? 0)
+const meIsServerAdmin = computed(() => app.members.find((m) => m.userId === meId.value)?.serverAdmin === true)
 const myNick = computed(() => app.members.find((m) => m.userId === meId.value)?.nick || server.state.username || '我')
 
 const CATEGORY_LABEL: Record<ExpCategory, string> = {
@@ -67,6 +68,8 @@ const evidence = ref<string[]>([])
 const evidenceNames = ref<string[]>([])
 const approverIds = ref<number[]>([])
 const ccIds = ref<number[]>([])
+// 公司审批人名单（审批人候选白名单；owner/admin/serverAdmin 豁免）
+const approverList = ref<number[]>([])
 const sendCard = ref(false) // 创建成功后给审批人发消息卡片
 const submitting = ref(false)
 const uploading = ref(false)
@@ -98,6 +101,7 @@ function loadDraft(): void {
   } catch (e) { console.error('[报销] 草稿读取失败', e) }
   // 新发起/未选抄送时预填公司默认审批抄送人（可替换/清空，非强制）
   void prefetchDefaultCc()
+  void prefetchApprovers()
 }
 // 发起审批时默认带出公司默认抄送人（仅当用户尚未选择抄送时预填；可替换/清空，非强制）
 async function prefetchDefaultCc(): Promise<void> {
@@ -108,6 +112,15 @@ async function prefetchDefaultCc(): Promise<void> {
     const ids = (ack.data as { userIds?: number[] })?.userIds
     if (ack.ok && Array.isArray(ids) && ids.length && !ccIds.value.length) ccIds.value = ids
   } catch (e) { console.error('[报销] 读取默认抄送失败', e) }
+}
+// 拉取公司审批人名单（审批人候选白名单；失败/空则不限制候选范围）
+async function prefetchApprovers(): Promise<void> {
+  if (!companyId.value) return
+  try {
+    const ack = await window.pantry.serverApproverListGet(companyId.value)
+    const ids = (ack.data as { userIds?: number[] })?.userIds
+    if (ack.ok && Array.isArray(ids)) approverList.value = ids
+  } catch (e) { console.error('[报销] 读取审批人名单失败', e) }
 }
 function saveDraft(): void {
   try {
@@ -208,7 +221,7 @@ const histPages = computed(() => Math.max(1, Math.ceil(histTotal.value / pageSiz
 
 // 审批操作按钮可见（需求 7.2）：pending 且（管理员 或 我在审批人名单里）。纯逻辑见 utils/approval。
 function canAct(r: ExpenseRequest): boolean {
-  return canActApproval({ status: r.status, meId: meId.value, approverIds: r.approverIds, isAdmin: isAdmin.value })
+  return canActApproval({ status: r.status, meId: meId.value, approverIds: r.approverIds, isAdmin: isAdmin.value, isServerAdmin: meIsServerAdmin.value, approverListIds: approverList.value })
 }
 async function approve(r: ExpenseRequest): Promise<void> {
   err.value = ''
@@ -335,7 +348,7 @@ onMounted(async () => {
       <div class="ev-pick-row">
         <div>
           <label class="ev-lab">审批人</label>
-          <CompanyContactPicker v-model="approverIds" title="选择审批人" placeholder="选择审批人" />
+          <CompanyContactPicker v-model="approverIds" :allowed-user-ids="approverList" title="选择审批人" placeholder="选择审批人" />
         </div>
         <div>
           <label class="ev-lab">抄送人</label>

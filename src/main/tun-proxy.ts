@@ -16,7 +16,18 @@ import { isElevated, spawnElevatedDetached } from './elevate'
 
 /** 代理协议：http（明文 HTTP 隧道）| socks5（SOCKS5，TCP+UDP）。 */
 export type ProxyProtocol = 'http' | 'socks5'
-export interface TunTarget { host: string; port: number; username?: string; password?: string; type?: ProxyProtocol }
+export interface TunTarget {
+  host: string
+  port: number
+  username?: string
+  password?: string
+  type?: ProxyProtocol
+  // DNS 上游（由服务端容器环境变量下发，客户端不写死）。
+  dnsPrimary?: string
+  dnsSecondary?: string
+  dnsSecure?: boolean
+  dnsSecureAddr?: string
+}
 
 let tunProc: ChildProcess | null = null
 let tunConfigPath = ''
@@ -90,16 +101,59 @@ function resolveSingBox(): string | null {
 
 /** 代理出站标签：route final、DNS remote detour 均引用该标签。 */
 const PROXY_OUTBOUND_TAG = 'proxy'
-/** 远端 DoH 服务器（经代理出站隧道解析，避免本地直连 DNS 不可达）。 */
-const REMOTE_DOH_SERVER = '1.1.1.1'
-const REMOTE_DOH_PORT = 443
-const REMOTE_DOH_PATH = '/dns-query'
+/** 明文 DNS 默认端口（UDP）。 */
+const DNS_UDP_PORT = 53
 
 /** 生成 sing-box TUN 配置：TUN inbound（auto_route 接管全流量含 UDP）。
  *  sing-box http 出站原生支持 Basic 账密认证，TUN 直连远端代理即可，无需本地中间商转发
  * （中间商仅用于浏览器/系统代理场景：Chrome 不走系统凭据管理器，认证在本地无鉴权端口层完成）。
- *  必备 DNS/路由口径：hijack-dns 接管 TUN 抓到的 53、私网直连、远程 DoH 走代理出站、
- *  default_domain_resolver 指向本地解析器；缺这些会导致 TUN 下域名无法解析、无网。 */
+ *  DNS 分两阶段：
+ *   1. 启动前：代理尚未建立，出站服务器入口若为域名，只能用 local 系统解析器前置解析（default_domain_resolver）；
+ *   2. TUN 运行后：外网域名一律由下发的远程 DNS（明文 UDP 或加密 DoH）经代理出站隧道解析（dns.final），
+ *      本机不做直连 DNS。私网地址走 direct 直连。
+ *  DNS 上游由服务端容器环境变量下发，客户端不写死。
+ *  必备规则：hijack-dns 接管 TUN 抓到的 53、私网直连、远程 DNS 走代理出站。 */
+
+/** 解析 DoH 地址：支持完整 URL（https://host[:port]/path）或裸 host/IP；返回 server、可选端口与 path。 */
+function splitDohAddr(addr: string): { host: string; port?: number; path: string } {
+  let host = addr.trim()
+  let path = '/dns-query'
+  const m = addr.trim().match(/^https?:\/\/([^/]+)(\/[^?]*)?/)
+  if (m) {
+    host = m[1]
+    path = m[2] || '/dns-query'
+  }
+  const hm = host.match(/^(.+):(\d+)$/)
+  if (hm) return { host: hm[1], port: Number(hm[2]), path }
+  return { host, path }
+}
+
+/** 按下发的 DNS 配置构造 dns.servers 与 final：local 前置解析；明文 UDP 主/备；可选 DoH 加密上游。 */
+function buildDns(remote: TunTarget): { servers: Record<string, unknown>[]; final: string } {
+  const servers: Record<string, unknown>[] = [{ type: 'local', tag: 'local' }]
+  const primary = (remote.dnsPrimary || '').trim()
+  const secondary = (remote.dnsSecondary || '').trim()
+  const secureAddr = (remote.dnsSecureAddr || '').trim()
+  const secure = !!remote.dnsSecure && secureAddr !== ''
+  let final = 'local'
+
+  if (primary) {
+    servers.push({ type: 'udp', tag: 'primary', server: primary, server_port: DNS_UDP_PORT, detour: PROXY_OUTBOUND_TAG })
+    final = 'primary'
+  }
+  if (secondary) {
+    servers.push({ type: 'udp', tag: 'secondary', server: secondary, server_port: DNS_UDP_PORT, detour: PROXY_OUTBOUND_TAG })
+  }
+  if (secure) {
+    const doh = splitDohAddr(secureAddr)
+    const secureServer: Record<string, unknown> = { type: 'https', tag: 'secure', server: doh.host, path: doh.path, detour: PROXY_OUTBOUND_TAG }
+    if (doh.port) secureServer.server_port = doh.port
+    servers.push(secureServer)
+    final = 'secure'
+  }
+  return { servers, final }
+}
+
 /** 按账号协议类型构造代理出站。socks5=TCP+UDP；http=明文隧道（隧道内承载 HTTP/HTTPS 目标）。 */
 function proxyOutbound(remote: TunTarget): Record<string, unknown> {
   const auth = { username: remote.username || '', password: remote.password || '' }
@@ -116,17 +170,12 @@ function proxyOutbound(remote: TunTarget): Record<string, unknown> {
 
 function buildConfig(remote: TunTarget): string {
   const tunAddr = [TUN_INET4]
+  const dns = buildDns(remote)
   const config = {
     log: { level: 'info', output: tunLogPath() },
     dns: {
-      servers: [
-        { type: 'local', tag: 'local' },
-        {
-          type: 'https', tag: 'remote', server: REMOTE_DOH_SERVER, server_port: REMOTE_DOH_PORT,
-          path: REMOTE_DOH_PATH, detour: PROXY_OUTBOUND_TAG
-        }
-      ],
-      final: 'remote',
+      servers: dns.servers,
+      final: dns.final,
       strategy: 'ipv4_only'
     },
     inbounds: [

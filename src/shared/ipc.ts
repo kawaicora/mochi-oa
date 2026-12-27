@@ -230,6 +230,9 @@ export const IpcChannels = {
   // 审批设置（公司默认审批抄送人）
   serverApprovalSettingsGet: 'server:approval:settings:get',
   serverApprovalSettingsSet: 'server:approval:settings:set',
+  // 公司级审批人名单（所有审批通用的可审批人员）
+  serverApproverListGet: 'server:approval:approver:get',
+  serverApproverListSet: 'server:approval:approver:set',
   // 网络申请（代理）
   serverProxyCreate: 'server:proxy:create',
   serverProxyList: 'server:proxy:list',
@@ -239,7 +242,7 @@ export const IpcChannels = {
   serverProxyRenew: 'server:proxy:renew',
   serverProxyAccountList: 'server:proxy:account:list',
   serverProxyNotifyStop: 'server:proxy:notify:stop',
-  // 代理服务器列表（服务端 proxy:server:list；第一项=服务端自身代理，其余=PROXY_SERVERS）
+  // 代理服务器列表（服务端 proxy:server:list；目前仅返回服务端自身代理一项）
   serverProxyServerList: 'server:proxy:server:list',
   // 考勤：收到审批/收到抄送
   serverAttendanceReceived: 'server:attendance:received',

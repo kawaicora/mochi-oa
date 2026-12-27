@@ -35,6 +35,8 @@ const props = withDefaults(
     open?: boolean
     /** 单选模式：点选即确认回传，触发按钮只展示一个姓名 */
     single?: boolean
+    /** 候选白名单 userId 集合；传入后仅名单内成员可见（owner/admin/serverAdmin 豁免保留），不传=全公司可选 */
+    allowedUserIds?: number[]
   }>(),
   {
     placeholder: '选择成员',
@@ -42,7 +44,8 @@ const props = withDefaults(
     max: 0,
     controlled: false,
     open: undefined,
-    single: false
+    single: false,
+    allowedUserIds: undefined
   }
 )
 const emit = defineEmits<{
@@ -74,6 +77,14 @@ const loading = ref(false)
 // 当前公司 id（company_id 隔离：只展示当前公司成员）
 const companyId = computed(() => app.activeCompanyId)
 
+/** 候选白名单过滤：未传白名单全量可见；owner/admin/serverAdmin 豁免保留。 */
+function memberAllowed(m: OrgMember): boolean {
+  if (!props.allowedUserIds || props.allowedUserIds.length === 0) return true
+  if (m.role === 'owner' || m.role === 'admin') return true
+  if (m.serverAdmin === true) return true
+  return props.allowedUserIds.includes(m.userId)
+}
+
 // 触发按钮上展示的已选成员对象
 const selectedMembers = computed<OrgMember[]>(() =>
   props.modelValue
@@ -96,7 +107,7 @@ async function buildGroups(): Promise<void> {
     const out: Group[] = []
     for (const d of depts) {
       try {
-        const ms = await app.loadDepartmentMembers(d.id)
+        const ms = (await app.loadDepartmentMembers(d.id)).filter(memberAllowed)
         if (ms.length) {
           out.push({ key: 'd-' + d.id, name: d.name, members: ms })
           ms.forEach((m) => used.add(m.userId))
@@ -106,7 +117,7 @@ async function buildGroups(): Promise<void> {
       }
     }
     // 未归属任何部门的成员 → 未分组
-    const rootMembers = (app.members || []).filter((m) => !used.has(m.userId))
+    const rootMembers = (app.members || []).filter((m) => !used.has(m.userId) && memberAllowed(m))
     if (rootMembers.length) out.unshift({ key: 'root', name: '未分组', members: rootMembers })
     groups.value = out
   } catch (e) {
