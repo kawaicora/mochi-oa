@@ -45,7 +45,7 @@ interface ProxyReq {
   expiresAt?: string
   nick?: string
   username?: string
-  account?: { host: string; port: number; username: string; password?: string | null; type?: 'http' | 'socks5'; httpPort?: number; socks5Port?: number } | null
+  account?: { host: string; port: number; username: string; password?: string | null; type?: 'http' | 'socks5'; httpPort?: number; socks5Port?: number; dnsPrimary?: string; dnsSecondary?: string; dnsSecure?: boolean; dnsSecureAddr?: string } | null
   notifyStopped?: boolean // 服务端：该条循环提醒已被停止（审批处理自动停止或用户主动停止）
 }
 
@@ -171,18 +171,21 @@ async function setProxy(r: ProxyReq): Promise<void> {
   const mode = proxyMode.value
   try {
     // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
-    // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
+    // 切到 TUN 全局接管：先清残留系统代理与本地中间商，避免旧系统代理指向已回收端口。
     if (mode === 'proxy') {
       await window.pantry.tunProxyClear()
+      await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
+    } else {
       await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
     }
     const acc = r.account
     // TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP/HTTPS（系统代理不支持 SOCKS5）。
     const httpPort = acc.httpPort && acc.httpPort > 0 ? acc.httpPort : acc.port
     const socks5Port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
+    const dns = { dnsPrimary: acc.dnsPrimary || '', dnsSecondary: acc.dnsSecondary || '', dnsSecure: !!acc.dnsSecure, dnsSecureAddr: acc.dnsSecureAddr || '' }
     const target = mode === 'tun'
-      ? { host: acc.host, port: socks5Port, username: acc.username || '', password: acc.password || '', type: 'socks5' as const, httpPort, socks5Port }
-      : { host: acc.host, port: httpPort, username: acc.username || '', password: acc.password || '', type: 'http' as const, httpPort, socks5Port }
+      ? { host: acc.host, port: socks5Port, username: acc.username || '', password: acc.password || '', type: 'socks5' as const, httpPort, socks5Port, ...dns }
+      : { host: acc.host, port: httpPort, username: acc.username || '', password: acc.password || '', type: 'http' as const, httpPort, socks5Port, ...dns }
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
       : await window.pantry.systemProxySet(toPlain(target))

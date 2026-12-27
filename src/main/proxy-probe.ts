@@ -34,6 +34,17 @@ function basicAuth(username: string, password: string): string {
   return 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')
 }
 
+/**
+ * 识别前置连接阶段的 DNS 解析失败：此时代理尚未建立，只能走本机系统解析，
+ * 解析不到代理域名就明确报 DNS 错误，不泛化成"连接失败"。
+ */
+function describeConnectError(e: NodeJS.ErrnoException): string {
+  if (e.code === 'ENOTFOUND' || e.code === 'EAI_AGAIN' || e.code === 'EAI_NONAME' || e.code === 'EAI_FAIL') {
+    return `代理服务器域名解析失败（DNS）：${e.message}`
+  }
+  return '探测连接失败：' + e.message
+}
+
 /** 解析代理响应首行状态码（如 `HTTP/1.1 200 Connection established`）。 */
 function parseStatus(line: string): { code: number; text: string } {
   const m = line.match(/^HTTP\/1\.[01]\s+(\d{3})\b/)
@@ -70,7 +81,7 @@ function probeThrough(host: string, port: number, auth: string): Promise<ProxyPr
       }
       finish({ ok: false, status: text, error: `代理响应异常：${text || '无状态行'}` })
     })
-    sock.on('error', (e) => finish({ ok: false, error: '探测连接失败：' + e.message }))
+    sock.on('error', (e) => finish({ ok: false, error: describeConnectError(e) }))
     sock.on('close', () => { clearTimeout(timer); finish({ ok: false, error: '探测连接已关闭' }) })
   })
 }
@@ -137,7 +148,7 @@ function probeSocks5(host: string, port: number, username: string, password: str
       }
       finish({ ok: true, status: 'SOCKS5 CONNECT 200' })
     })
-    sock.on('error', (e) => finish({ ok: false, error: '探测连接失败：' + e.message }))
+    sock.on('error', (e) => finish({ ok: false, error: describeConnectError(e) }))
     sock.on('close', () => finish({ ok: false, error: '探测连接已关闭' }))
   })
 }

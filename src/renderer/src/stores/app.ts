@@ -675,6 +675,10 @@ export const useAppStore = defineStore('app', () => {
     type?: ProxyProtocol
     httpPort?: number
     socks5Port?: number
+    dnsPrimary?: string
+    dnsSecondary?: string
+    dnsSecure?: boolean
+    dnsSecureAddr?: string
   }
   interface ProxyActiveRecord {
     mode: 'proxy' | 'tun'
@@ -686,6 +690,10 @@ export const useAppStore = defineStore('app', () => {
     httpPort?: number
     socks5Port?: number
     expiresAt?: string
+    dnsPrimary?: string
+    dnsSecondary?: string
+    dnsSecure?: boolean
+    dnsSecureAddr?: string
   }
 
   /** 按连接模式解析出站目标：TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP（系统代理不支持 SOCKS5）。 */
@@ -693,10 +701,16 @@ export const useAppStore = defineStore('app', () => {
     const password = acc.password || ''
     const httpPort = acc.httpPort && acc.httpPort > 0 ? acc.httpPort : acc.port
     const socks5Port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
-    if (mode === 'tun') {
-      return { host: acc.host, port: socks5Port, username: acc.username, password, type: 'socks5' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '' }
+    const dns = {
+      dnsPrimary: acc.dnsPrimary || '',
+      dnsSecondary: acc.dnsSecondary || '',
+      dnsSecure: !!acc.dnsSecure,
+      dnsSecureAddr: acc.dnsSecureAddr || '',
     }
-    return { host: acc.host, port: httpPort, username: acc.username, password, type: 'http' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '' }
+    if (mode === 'tun') {
+      return { host: acc.host, port: socks5Port, username: acc.username, password, type: 'socks5' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '', ...dns }
+    }
+    return { host: acc.host, port: httpPort, username: acc.username, password, type: 'http' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '', ...dns }
   }
 
   function readStoredProxy(): ProxyActiveRecord | null {
@@ -713,11 +727,14 @@ export const useAppStore = defineStore('app', () => {
     } catch { return null }
   }
 
-  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; type?: ProxyProtocol; httpPort?: number; socks5Port?: number; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
+  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; type?: ProxyProtocol; httpPort?: number; socks5Port?: number; expiresAt?: string; dnsPrimary?: string; dnsSecondary?: string; dnsSecure?: boolean; dnsSecureAddr?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
     // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
-    // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
+    // 切到 TUN 全局接管：先清掉残留的系统代理与本地中间商，避免旧系统代理指向已回收端口；
+    // TUN 是否已在运行（复用/沿用）由主进程归属判断决定。
     if (mode === 'proxy') {
       await window.pantry.tunProxyClear()
+      await window.pantry.systemProxyClear(toPlain({ host: target.host, port: target.port }))
+    } else {
       await window.pantry.systemProxyClear(toPlain({ host: target.host, port: target.port }))
     }
     const ack = mode === 'tun'
@@ -725,7 +742,7 @@ export const useAppStore = defineStore('app', () => {
       : await window.pantry.systemProxySet(toPlain(target))
     if (ack.ok) {
       try {
-        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, httpPort: target.httpPort, socks5Port: target.socks5Port, expiresAt: target.expiresAt || '' }))
+        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, httpPort: target.httpPort, socks5Port: target.socks5Port, expiresAt: target.expiresAt || '', dnsPrimary: target.dnsPrimary, dnsSecondary: target.dnsSecondary, dnsSecure: target.dnsSecure, dnsSecureAddr: target.dnsSecureAddr }))
       } catch { /* ignore */ }
       console.log('[proxy] 中间商代理已自动连接', target.host + ':' + target.port)
       return true
@@ -782,7 +799,11 @@ export const useAppStore = defineStore('app', () => {
       type: (tun ? 'socks5' : 'http') as ProxyProtocol,
       httpPort: saved.httpPort,
       socks5Port: saved.socks5Port,
-      expiresAt: saved.expiresAt
+      expiresAt: saved.expiresAt,
+      dnsPrimary: saved.dnsPrimary,
+      dnsSecondary: saved.dnsSecondary,
+      dnsSecure: saved.dnsSecure,
+      dnsSecureAddr: saved.dnsSecureAddr,
     }
     return applyProxyTarget(target, mode)
   }
