@@ -12,7 +12,7 @@ import path from 'node:path'
 import { app } from 'electron'
 import { probeRemoteProxy } from './proxy-probe'
 import { clearSystemProxy } from './system-proxy'
-import { isElevated, spawnElevatedDetached } from './elevate'
+import { isElevated, spawnElevatedDetached, runElevated } from './elevate'
 
 /** 代理协议：http（明文 HTTP 隧道）| socks5（SOCKS5，TCP+UDP）。 */
 export type ProxyProtocol = 'http' | 'socks5'
@@ -215,6 +215,7 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
     return { ok: true }
   }
   await stopTunProxy() // 仅清理我方残留（归属守卫，不碰第三方）
+  await removeOursAdapter() // 兜底：上次异常退出残留的 wintun 网卡，先删再建，避免同名冲突
 
   // 第一步：直连远端代理验证账密与连通性，失败则不写 TUN 配置。
   const remote = await probeRemoteProxy(t)
@@ -311,6 +312,46 @@ function spawnDirect(exe: string, args: string[]): Promise<{ ok: boolean; error?
   })
 }
 
+/** 仅按我方专属接口名检测 TUN 网卡是否存在（不要求地址，兼容残留地址已丢失的场景）。 */
+function adapterNamePresent(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (ok: boolean) => resolve(ok)
+    if (process.platform === 'win32') {
+      const { execFile } = require('node:child_process') as typeof import('node:child_process')
+      execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
+        if (err) return done(false)
+        done(stdout.includes(TUN_IF_NAME))
+      })
+    } else if (process.platform === 'darwin') {
+      const { exec } = require('node:child_process') as typeof import('node:child_process')
+      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME)))
+    } else {
+      const { exec } = require('node:child_process') as typeof import('node:child_process')
+      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME)))
+    }
+  })
+}
+
+/** 删除我方残留 TUN 网卡（归属守卫：仅我方接口名）。删除后轮询等待消失。
+ *  用于上次进程异常退出、wintun 网卡未释放、本次同名创建报 "Cannot create a file when that file already exists" 的场景。 */
+async function removeOursAdapter(): Promise<void> {
+  const present = await adapterNamePresent()
+  if (!present) return
+  console.log('[tun] 检测到残留 TUN 网卡，先删除后重建：' + TUN_IF_NAME)
+  if (process.platform === 'win32') {
+    const ps = `Remove-NetAdapter -Name '${TUN_IF_NAME}' -Confirm:$false -ErrorAction SilentlyContinue`
+    await runElevated(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps]).catch(() => {})
+  } else if (process.platform === 'linux') {
+    await runElevated(['ip', 'link', 'del', TUN_IF_NAME]).catch(() => {})
+  }
+  // 轮询等待网卡消失，最多 ~3s
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => setTimeout(r, 300))
+    if (!(await adapterNamePresent())) { console.log('[tun] 残留网卡已删除'); return }
+  }
+  console.warn('[tun] 残留网卡未能完全删除，重启后生效')
+}
+
 /** 判断现有 TUN 网卡是否为本软件创建（我方接口名 + 我方内网地址同时命中才算）。 */
 function oursAdapterPresent(): Promise<boolean> {
   return new Promise((resolve) => {
@@ -390,6 +431,7 @@ export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; ski
       tunProc = null
       if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
       if (still) { console.error('[tun] sing-box 进程仍在运行，TUN 网卡可能未释放') ; return { ok: false, error: 'sing-box 进程仍在运行，TUN 网卡可能未释放' } }
+      await removeOursAdapter()
       console.log('[tun] 已停止 TUN 代理，进程已退出')
       return { ok: true }
     }
@@ -402,6 +444,7 @@ export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; ski
     }
     tunProc = null
     if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
+    await removeOursAdapter()
     console.log('[tun] 已停止 TUN 代理，进程已退出')
     return { ok: true }
   } catch (e) {
