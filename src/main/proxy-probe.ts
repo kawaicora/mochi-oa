@@ -20,6 +20,8 @@ export interface ProxyProbeTarget {
   port: number
   username?: string
   password?: string
+  /** 出站协议：http（明文 HTTP 隧道，默认）| socks5（RFC1928 握手 + 账密）。 */
+  type?: string
 }
 
 export interface ProxyProbeResult {
@@ -73,8 +75,78 @@ function probeThrough(host: string, port: number, auth: string): Promise<ProxyPr
   })
 }
 
-/** 第一步：直连远端代理验证账密与连通性（账密随请求带）。 */
+/**
+ * SOCKS5 探测：完成 RFC1928 握手 + RFC1929 账密认证 + CONNECT 到探测目标。
+ * REP=0x00 视为连通；认证子协商 status=0x01 判账密错误；其余 REP 判不可用。
+ */
+function probeSocks5(host: string, port: number, username: string, password: string): Promise<ProxyProbeResult> {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, host, () => {
+      // 握手：VER=5，NMETHODS=1，METHOD=0x02（用户名/密码）
+      sock.write(Buffer.from([0x05, 0x01, 0x02]))
+    })
+    let settled = false
+    let phase: 'method' | 'auth' | 'connect' = 'method'
+    let buf = Buffer.alloc(0)
+    const finish = (r: ProxyProbeResult) => {
+      clearTimeout(timer)
+      if (!settled) { settled = true; sock.destroy(); resolve(r) }
+    }
+    const timer = setTimeout(() => finish({ ok: false, error: '探测超时' }), PROBE_TIMEOUT_MS)
+
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, Buffer.from(chunk)])
+      if (phase === 'method') {
+        if (buf.length < 2) return
+        const ver = buf[0], method = buf[1]
+        buf = buf.slice(2)
+        if (ver !== 0x05) return finish({ ok: false, error: '代理响应异常：非 SOCKS5 版本 0x0' + ver.toString(16) })
+        if (method !== 0x02) return finish({ ok: false, error: '代理不支持账密认证方法（0x02）' })
+        // 账密子协商：VER=0x01, ulen, user, plen, pass
+        const u = Buffer.from(username, 'utf8')
+        const p = Buffer.from(password, 'utf8')
+        if (u.length > 255 || p.length > 255) return finish({ ok: false, error: '账密长度超出 SOCKS5 限制' })
+        sock.write(Buffer.concat([
+          Buffer.from([0x01, u.length]), u,
+          Buffer.from([p.length]), p
+        ]))
+        phase = 'auth'
+        return
+      }
+      if (phase === 'auth') {
+        if (buf.length < 2) return
+        const av = buf[0], status = buf[1]
+        buf = buf.slice(2)
+        if (av !== 0x01) return finish({ ok: false, error: '代理认证子协商版本异常' })
+        if (status !== 0x00) return finish({ ok: false, status: 'SOCKS5 auth 0x01', error: '代理账密无效（407）' })
+        // CONNECT 请求：VER=5 CMD=1 RSV=0 ATYP=0x03(域名) DST.ADDR DST.PORT
+        const h = Buffer.from(PROBE_TARGET_HOST, 'utf8')
+        sock.write(Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, 0x03, h.length]), h,
+          Buffer.from([(PROBE_TARGET_PORT >> 8) & 0xff, PROBE_TARGET_PORT & 0xff])
+        ]))
+        phase = 'connect'
+        return
+      }
+      // connect：响应 VER, REP, RSV, ATYP, BND.ADDR, BND.PORT
+      if (buf.length < 4) return
+      const rep = buf[1]
+      if (rep !== 0x00) {
+        const msg = rep === 0x05 ? '目标连接被拒绝' : ('SOCKS5 连接失败（REP 0x' + rep.toString(16) + '）')
+        return finish({ ok: false, status: 'SOCKS5 REP 0x' + rep.toString(16), error: msg })
+      }
+      finish({ ok: true, status: 'SOCKS5 CONNECT 200' })
+    })
+    sock.on('error', (e) => finish({ ok: false, error: '探测连接失败：' + e.message }))
+    sock.on('close', () => finish({ ok: false, error: '探测连接已关闭' }))
+  })
+}
+
+/** 第一步：直连远端代理验证账密与连通性（账密随请求带）。按出站协议分流：socks5 走握手探测，http 走 CONNECT。 */
 export function probeRemoteProxy(target: ProxyProbeTarget): Promise<ProxyProbeResult> {
+  if (target.type === 'socks5') {
+    return probeSocks5(target.host, Number(target.port), target.username || '', target.password || '')
+  }
   const auth = target.username ? basicAuth(target.username, target.password || '') : ''
   return probeThrough(target.host, Number(target.port), auth)
 }

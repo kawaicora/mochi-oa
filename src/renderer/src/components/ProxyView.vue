@@ -166,9 +166,11 @@ async function setProxy(r: ProxyReq): Promise<void> {
     }
     const acc = r.account
     // TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP/HTTPS（系统代理不支持 SOCKS5）。
+    const httpPort = acc.httpPort && acc.httpPort > 0 ? acc.httpPort : acc.port
+    const socks5Port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
     const target = mode === 'tun'
-      ? { host: acc.host, port: acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port, username: acc.username || '', password: acc.password || '', type: 'socks5' as const }
-      : { host: acc.host, port: acc.port, username: acc.username || '', password: acc.password || '', type: 'http' as const }
+      ? { host: acc.host, port: socks5Port, username: acc.username || '', password: acc.password || '', type: 'socks5' as const, httpPort, socks5Port }
+      : { host: acc.host, port: httpPort, username: acc.username || '', password: acc.password || '', type: 'http' as const, httpPort, socks5Port }
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
       : await window.pantry.systemProxySet(toPlain(target))
