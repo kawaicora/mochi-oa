@@ -13,7 +13,7 @@ import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
 
 const execAsync = promisify(exec)
 
-export interface ProxyTarget { host: string; port: number; username?: string; password?: string }
+export interface ProxyTarget { host: string; port: number; username?: string; password?: string; type?: string }
 
 /**
  * 当前平台系统代理是否不支持内嵌账号密码、需要本地中间商（无鉴权转发）转发。

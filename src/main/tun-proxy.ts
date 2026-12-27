@@ -10,12 +10,13 @@ import { spawn, ChildProcess, execFile } from 'node:child_process'
 import { writeFileSync, mkdirSync, existsSync, rmSync, chmodSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { startLocalForward, stopLocalForward } from './local-proxy'
-import { probeRemoteProxy, probeLocalProxy } from './proxy-probe'
+import { probeRemoteProxy } from './proxy-probe'
 import { clearSystemProxy } from './system-proxy'
 import { isElevated, spawnElevatedDetached } from './elevate'
 
-export interface TunTarget { host: string; port: number; username?: string; password?: string }
+/** 代理协议：http（明文 HTTP 隧道）| socks5（SOCKS5，TCP+UDP）。 */
+export type ProxyProtocol = 'http' | 'socks5'
+export interface TunTarget { host: string; port: number; username?: string; password?: string; type?: ProxyProtocol }
 
 let tunProc: ChildProcess | null = null
 let tunConfigPath = ''
@@ -87,25 +88,62 @@ function resolveSingBox(): string | null {
   return null
 }
 
+/** 代理出站标签：route final、DNS remote detour 均引用该标签。 */
+const PROXY_OUTBOUND_TAG = 'proxy'
+/** 远端 DoH 服务器（经代理出站隧道解析，避免本地直连 DNS 不可达）。 */
+const REMOTE_DOH_SERVER = '1.1.1.1'
+const REMOTE_DOH_PORT = 443
+const REMOTE_DOH_PATH = '/dns-query'
+
 /** 生成 sing-box TUN 配置：TUN inbound（auto_route 接管全流量含 UDP）。
- *  Windows/Linux：出站挂本地中间商（无鉴权，认证在中间商层完成）。
- *  macOS：系统/出站支持账密直连，跳过中间商，出站直连远端带账密。 */
-function buildConfig(remote: TunTarget, local: { host: string; port: number } | null): string {
-  const tunAddr = [TUN_INET4]
-  const relayOutbound = local
-    ? { type: 'http', tag: 'proxy', server: local.host, server_port: local.port }
-    : {
-        type: 'http', tag: 'proxy', server: remote.host, server_port: remote.port,
-        username: remote.username || '', password: remote.password || ''
+ *  sing-box http 出站原生支持 Basic 账密认证，TUN 直连远端代理即可，无需本地中间商转发
+ * （中间商仅用于浏览器/系统代理场景：Chrome 不走系统凭据管理器，认证在本地无鉴权端口层完成）。
+ *  必备 DNS/路由口径：hijack-dns 接管 TUN 抓到的 53、私网直连、远程 DoH 走代理出站、
+ *  default_domain_resolver 指向本地解析器；缺这些会导致 TUN 下域名无法解析、无网。 */
+/** 按账号协议类型构造代理出站。socks5=TCP+UDP；http=明文隧道（隧道内承载 HTTP/HTTPS 目标）。 */
+function proxyOutbound(remote: TunTarget): Record<string, unknown> {
+  const auth = { username: remote.username || '', password: remote.password || '' }
+  switch (remote.type) {
+    case 'socks5':
+      return {
+        type: 'socks', tag: PROXY_OUTBOUND_TAG, server: remote.host, server_port: remote.port,
+        version: '5', network: ['tcp', 'udp'], ...auth
       }
-  return JSON.stringify({
+    default:
+      return { type: 'http', tag: PROXY_OUTBOUND_TAG, server: remote.host, server_port: remote.port, ...auth }
+  }
+}
+
+function buildConfig(remote: TunTarget): string {
+  const tunAddr = [TUN_INET4]
+  const config = {
     log: { level: 'info', output: tunLogPath() },
+    dns: {
+      servers: [
+        { type: 'local', tag: 'local' },
+        {
+          type: 'https', tag: 'remote', server: REMOTE_DOH_SERVER, server_port: REMOTE_DOH_PORT,
+          path: REMOTE_DOH_PATH, detour: PROXY_OUTBOUND_TAG
+        }
+      ],
+      final: 'remote',
+      strategy: 'ipv4_only'
+    },
     inbounds: [
-      { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
+      { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'gvisor', mtu: 1500 }
     ],
-    outbounds: [relayOutbound, { type: 'direct', tag: 'direct' }],
-    route: { final: 'proxy', auto_detect_interface: true }
-  }, null, 2)
+    outbounds: [proxyOutbound(remote), { type: 'direct', tag: 'direct' }],
+    route: {
+      auto_detect_interface: true,
+      default_domain_resolver: 'local',
+      rules: [
+        { action: 'hijack-dns' },
+        { ip_is_private: true, action: 'route', outbound: 'direct' }
+      ],
+      final: PROXY_OUTBOUND_TAG
+    }
+  }
+  return JSON.stringify(config, null, 2)
 }
 
 /** 判断现有 TUN 是否为本软件创建且仍在运行（我方网卡 + 我方进程同时命中）。 */
@@ -129,7 +167,7 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   }
   await stopTunProxy() // 仅清理我方残留（归属守卫，不碰第三方）
 
-  // 第一步：直连远端代理验证账密与连通性，失败则不起中间商、不写 TUN 配置。
+  // 第一步：直连远端代理验证账密与连通性，失败则不写 TUN 配置。
   const remote = await probeRemoteProxy(t)
   if (!remote.ok) return { ok: false, error: '远端代理验证失败：' + (remote.error || remote.status || '未知错误') }
   console.log('[tun] 远端代理验证通过', remote.status || '')
@@ -138,30 +176,11 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   if (!exe) return { ok: false, error: '未找到内置 sing-box 二进制，请确认随包资源完整' }
   tunExePath = exe
 
-  // Windows/Linux：起本地无鉴权中间商，sing-box 出站只连 127.0.0.1，认证在中间商层完成。
-  // macOS：出站支持账密直连，跳过中间商，直接连远端（由系统代理同一模式选择控制）。
-  const useRelay = process.platform !== 'darwin'
-  let localPort = 0
-  if (useRelay) {
-    try {
-      localPort = await startLocalForward(host, port, t.username || '', t.password || '')
-    } catch (e) {
-      return { ok: false, error: '本地中间商启动失败：' + String(e) }
-    }
-    // 第三步：经中间商复测可上网，失败回滚中间商，不写 TUN 配置。
-    const local = await probeLocalProxy(localPort)
-    if (!local.ok) {
-      stopLocalForward()
-      return { ok: false, error: '本地中间商出口验证失败：' + (local.error || local.status || '未知错误') }
-    }
-    console.log('[tun] 中间商出口验证通过', local.status || '')
-  }
-
   // 配置写到 userData 稳定目录（提权后的进程也能稳定读取），日志同目录落盘
   const dir = tunDir()
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   tunConfigPath = path.join(dir, 'config.json')
-  writeFileSync(tunConfigPath, buildConfig(t, useRelay ? { host: '127.0.0.1', port: localPort } : null), 'utf8')
+  writeFileSync(tunConfigPath, buildConfig(t), 'utf8')
 
   // Linux 需可执行位
   if (process.platform !== 'win32') { try { chmodSync(exe, 0o755) } catch { /* ignore */ } }
@@ -169,7 +188,6 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   // 预检：先在当前进程内校验配置合法性，避免拉起一个启动即退出的死进程
   const chk = await checkConfig(exe, tunConfigPath)
   if (!chk.ok) {
-    stopLocalForward()
     return { ok: false, error: 'TUN 配置校验失败：' + chk.error }
   }
 
@@ -178,11 +196,9 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   try {
     started = await launchTunDaemon(exe, ['run', '-c', tunConfigPath])
   } catch (e) {
-    stopLocalForward()
     return { ok: false, error: String(e) }
   }
   if (!started.ok) {
-    stopLocalForward()
     return started
   }
 
@@ -191,7 +207,6 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
   if (!up) {
     const tail = readLogTail()
     await stopTunProxy()
-    stopLocalForward()
     return { ok: false, error: 'TUN 虚拟网卡未创建（需管理员/root 权限或 wintun 驱动）' + (tail ? '：' + tail : '，已回滚') }
   }
 

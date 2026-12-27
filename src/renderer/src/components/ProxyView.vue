@@ -45,21 +45,10 @@ interface ProxyReq {
   expiresAt?: string
   nick?: string
   username?: string
-  account?: { host: string; port: number; username: string; password?: string | null } | null
+  account?: { host: string; port: number; username: string; password?: string | null; type?: 'http' | 'socks5'; httpPort?: number; socks5Port?: number } | null
   notifyStopped?: boolean // 服务端：该条循环提醒已被停止（审批处理自动停止或用户主动停止）
 }
 
-// 代理服务器（服务端 proxy:server:list 下发；self=true 为服务端自身出网代理）
-interface ProxyServer {
-  name: string
-  host: string
-  port: number
-  type: string
-  self?: boolean
-  auth: boolean
-  user: string
-  password?: string
-}
 const app = useAppStore()
 const server = useServerStore()
 const companyId = computed(() => app.activeCompanyId)
@@ -175,18 +164,22 @@ async function setProxy(r: ProxyReq): Promise<void> {
       await window.pantry.tunProxyClear()
       await window.pantry.systemProxyClear(toPlain({ host: lastProxy.value?.host, port: lastProxy.value?.port }))
     }
-    const target = { host: r.account.host, port: r.account.port, username: r.account.username || '', password: r.account.password || '' }
+    const acc = r.account
+    // TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP/HTTPS（系统代理不支持 SOCKS5）。
+    const target = mode === 'tun'
+      ? { host: acc.host, port: acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port, username: acc.username || '', password: acc.password || '', type: 'socks5' as const }
+      : { host: acc.host, port: acc.port, username: acc.username || '', password: acc.password || '', type: 'http' as const }
     const ack = mode === 'tun'
       ? await window.pantry.tunProxySet(toPlain(target))
       : await window.pantry.systemProxySet(toPlain(target))
     if (ack.ok) {
       proxyOn.value = true
-      lastProxy.value = { host: r.account.host, port: r.account.port }
-      // 持久化代理信息（含 expiresAt 与模式），供启动检查/到期自动断开
-      try { localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: r.account.host, port: r.account.port, username: target.username, password: target.password, expiresAt: r.expiresAt || '' })) } catch { console.warn("设置代理配置到本地存储失败") }
+      lastProxy.value = { host: target.host, port: target.port }
+      // 持久化代理信息（含 type、expiresAt 与模式），供启动检查/到期自动断开
+      try { localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, expiresAt: r.expiresAt || '' })) } catch { console.warn("设置代理配置到本地存储失败") }
       refreshActiveExpiry()
       // TUN 是全局接管，纯代理走系统代理——提示当前模式
-      console.log('[代理] 已开启', mode === 'tun' ? 'TUN(sing-box) 全局代理' : '系统纯代理', r.account.host + ':' + r.account.port)
+      console.log('[代理] 已开启', mode === 'tun' ? 'TUN(sing-box) 全局代理' : '系统纯代理', target.host + ':' + target.port)
     } else alert('设置' + (mode === 'tun' ? 'TUN' : '代理') + '失败：' + (ack.error || ''))
   } catch (e) { console.error('[代理] 设置失败', e); alert('设置代理异常') }
 }
@@ -213,44 +206,6 @@ async function clearProxy(): Promise<void> {
   } catch (e) { console.error('[代理] 断开异常', e) }
 }
 
-// ===== 代理服务器下拉（服务端 proxy:server:list：第一项=服务端自身代理，其余=PROXY_SERVERS） =====
-const servers = ref<ProxyServer[]>([])
-const selServer = ref<ProxyServer | null>(null)
-const srvOn = ref(false)
-
-async function loadServers(): Promise<void> {
-  try {
-    const ack = await window.pantry.serverProxyServerList()
-    if (ack.ok) servers.value = (ack.data as { servers?: ProxyServer[] })?.servers ?? []
-    else console.error('[代理] 服务器列表加载失败', ack.error)
-  } catch (e) { console.error('[代理] 服务器列表异常', e) }
-}
-/** 连接选中的代理服务器（走系统代理：本地无鉴权转发 + 认证在本地转发层完成） */
-async function connectServer(): Promise<void> {
-  err.value = ''; okMsg.value = ''
-  const s = selServer.value
-  if (!s) { err.value = '请先选择代理服务器'; return }
-  if (!s.host || !s.port) { err.value = '代理服务器地址不完整'; return }
-  try {
-    const target = { host: s.host, port: Number(s.port), username: s.user || '', password: s.password || '' }
-    const ack = await window.pantry.systemProxySet(toPlain(target))
-    if (ack.ok) {
-      srvOn.value = true
-      okMsg.value = '已连接代理：' + s.name + '（' + s.host + ':' + s.port + '）'
-      // 持久化，供启动检查/到期自动断开
-      try { localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode: 'proxy', host: s.host, port: s.port, username: target.username, password: target.password, expiresAt: '' })) } catch { /* ignore */ }
-      refreshActiveExpiry()
-    } else alert('连接代理失败：' + (ack.error || ''))
-  } catch (e) { console.error('[代理] 连接服务器异常', e); alert('连接代理异常') }
-}
-async function disconnectServer(): Promise<void> {
-  err.value = ''; okMsg.value = ''
-  try {
-    const ack = await window.pantry.systemProxyClear(toPlain({ host: selServer.value?.host, port: selServer.value?.port }))
-    if (ack.ok) { srvOn.value = false; okMsg.value = '已断开代理'; refreshActiveExpiry(); try { localStorage.removeItem('mochi:proxyActive') } catch { /* ignore */ } } else alert('断开代理失败：' + (ack.error || ''))
-  } catch (e) { console.error('[代理] 断开服务器异常', e) }
-}
-
 const statusLabel: Record<string, string> = { pending: '待审批', approved: '已通过', rejected: '已拒绝', renew_pending: '续期中' }
 
 onMounted(async () => {
@@ -260,7 +215,6 @@ onMounted(async () => {
     needsRelay.value = (n.data as { needsRelay?: boolean } | undefined)?.needsRelay !== false
   } catch { needsRelay.value = true }
   await load()
-  await loadServers()
   // 自动创建本地中间商并接入已开通账号（账号密码不在界面展示）
   await app.ensureAutoProxy()
   proxyOn.value = !!localStorage.getItem('mochi:proxyActive')
@@ -291,22 +245,6 @@ onUnmounted(() => {
     <div class="pv-tabs">
       <button :class="{ on: myTab === 'mine' }" @click="myTab = 'mine'; load()">我的申请</button>
       <button v-if="app.isAdmin" :class="{ on: myTab === 'todo' }" @click="myTab = 'todo'; load()">待审批</button>
-    </div>
-
-    <!-- 代理服务器连接（服务端 proxy:server:list 下拉；账密不下发，只展示中间商状态） -->
-    <div v-if="myTab === 'mine'" class="pv-form">
-      <div class="pv-t">代理服务器连接</div>
-      <div class="pv-row"><label>服务器</label>
-        <select v-model="selServer" class="pv-select">
-          <option :value="null" disabled>选择代理服务器</option>
-          <option v-for="s in servers" :key="s.host + ':' + s.port" :value="s">{{ s.name }}（{{ s.host }}:{{ s.port }}）</option>
-        </select>
-      </div>
-      <div class="pv-row"><span :class="['pv-state', srvOn ? 'on' : 'off']">{{ srvOn ? '中间代理已连接' : '中间代理未连接' }}</span></div>
-      <div class="pv-row">
-        <button class="pv-submit" @click="connectServer">连接代理</button>
-        <button v-if="srvOn" @click="disconnectServer">断开代理</button>
-      </div>
     </div>
 
     <!-- 申请表单（员工） -->
@@ -392,8 +330,7 @@ onUnmounted(() => {
 .pv-t { font-size: 14px; font-weight: 700; margin-bottom: 10px; }
 .pv-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: 13px; }
 .pv-row label { min-width: 90px; color: var(--dt-text-3); }
-.pv-row textarea, .pv-row input, .pv-select { flex: 1; border: 1px solid var(--dt-border); border-radius: 4px; padding: 6px; font-size: 13px; }
-.pv-select { background: #fff; }
+.pv-row textarea, .pv-row input { flex: 1; border: 1px solid var(--dt-border); border-radius: 4px; padding: 6px; font-size: 13px; }
 .pv-pick { border: 1px solid var(--dt-border); background: #fff; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 13px; }
 .pv-err { color: #d92b3a; font-size: 13px; margin: 6px 0; }
 .pv-ok { color: #2fbb6b; font-size: 13px; margin: 6px 0; }
