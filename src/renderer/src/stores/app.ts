@@ -683,17 +683,20 @@ export const useAppStore = defineStore('app', () => {
     username: string
     password: string
     type?: ProxyProtocol
+    httpPort?: number
+    socks5Port?: number
     expiresAt?: string
   }
 
   /** 按连接模式解析出站目标：TUN(sing-box) 固定走 SOCKS5（承载 UDP）；系统代理固定走 HTTP（系统代理不支持 SOCKS5）。 */
   function resolveProxyTarget(acc: ProxyAccountView, mode: 'proxy' | 'tun', expiresAt?: string) {
     const password = acc.password || ''
+    const httpPort = acc.httpPort && acc.httpPort > 0 ? acc.httpPort : acc.port
+    const socks5Port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
     if (mode === 'tun') {
-      const port = acc.socks5Port && acc.socks5Port > 0 ? acc.socks5Port : acc.port
-      return { host: acc.host, port, username: acc.username, password, type: 'socks5' as ProxyProtocol, expiresAt: expiresAt || '' }
+      return { host: acc.host, port: socks5Port, username: acc.username, password, type: 'socks5' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '' }
     }
-    return { host: acc.host, port: acc.port, username: acc.username, password, type: 'http' as ProxyProtocol, expiresAt: expiresAt || '' }
+    return { host: acc.host, port: httpPort, username: acc.username, password, type: 'http' as ProxyProtocol, httpPort, socks5Port, expiresAt: expiresAt || '' }
   }
 
   function readStoredProxy(): ProxyActiveRecord | null {
@@ -710,7 +713,7 @@ export const useAppStore = defineStore('app', () => {
     } catch { return null }
   }
 
-  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; type?: ProxyProtocol; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
+  async function applyProxyTarget(target: { host: string; port: number; username: string; password: string; type?: ProxyProtocol; httpPort?: number; socks5Port?: number; expiresAt?: string }, mode: 'proxy' | 'tun'): Promise<boolean> {
     // 切到纯代理模式：先停旧 TUN，再清旧系统代理。
     // TUN 模式不预先拆链路：是否复用/沿用已在跑的我方 TUN，由主进程归属判断决定。
     if (mode === 'proxy') {
@@ -722,7 +725,7 @@ export const useAppStore = defineStore('app', () => {
       : await window.pantry.systemProxySet(toPlain(target))
     if (ack.ok) {
       try {
-        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, expiresAt: target.expiresAt || '' }))
+        localStorage.setItem('mochi:proxyActive', JSON.stringify({ mode, host: target.host, port: target.port, username: target.username, password: target.password, type: target.type, httpPort: target.httpPort, socks5Port: target.socks5Port, expiresAt: target.expiresAt || '' }))
       } catch { /* ignore */ }
       console.log('[proxy] 中间商代理已自动连接', target.host + ':' + target.port)
       return true
@@ -763,14 +766,25 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
-  /** 已连接状态下切换连接模式（纯代理 ↔ TUN）：复用本地已存凭据，走与自动连接同一套归属判断/创建流程。 */
+  /** 已连接状态下切换连接模式（纯代理 ↔ TUN）：复用本地已存凭据，按目标模式重选端口与协议，走同一套归属判断/创建流程。 */
   async function switchProxyMode(mode: 'proxy' | 'tun'): Promise<boolean> {
     const saved = readStoredProxy()
     if (!saved) return false
-    return applyProxyTarget(
-      { host: saved.host, port: saved.port, username: saved.username || '', password: saved.password || '', expiresAt: saved.expiresAt },
-      mode
-    )
+    const tun = mode === 'tun'
+    const port = tun
+      ? (saved.socks5Port && saved.socks5Port > 0 ? saved.socks5Port : saved.port)
+      : (saved.httpPort && saved.httpPort > 0 ? saved.httpPort : saved.port)
+    const target = {
+      host: saved.host,
+      port,
+      username: saved.username || '',
+      password: saved.password || '',
+      type: (tun ? 'socks5' : 'http') as ProxyProtocol,
+      httpPort: saved.httpPort,
+      socks5Port: saved.socks5Port,
+      expiresAt: saved.expiresAt
+    }
+    return applyProxyTarget(target, mode)
   }
 
   async function bootstrap(): Promise<void> {
