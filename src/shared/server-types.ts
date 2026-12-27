@@ -250,6 +250,7 @@ export interface OrgMember {
   extra?: string
   location?: string
   online?: boolean
+  serverAdmin?: boolean
   joinedAt?: string
 }
 

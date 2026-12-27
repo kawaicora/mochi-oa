@@ -1922,6 +1922,17 @@ export class ServerClient extends EventEmitter {
     return emitWithAck(this.socket, 'approval:settingsSet', payload)
   }
 
+  /** 公司审批人名单：读 userId 列表（成员可读，发起审批选审批人候选用） */
+  async approverListGet(companyId: number): Promise<Ack> {
+    if (!this.socket) return { ok: false, error: '未连接' }
+    return emitWithAck(this.socket, 'approval:approverGet', { companyId })
+  }
+  /** 公司审批人名单：整表替换（owner/admin） */
+  async approverListSet(payload: Record<string, unknown>): Promise<Ack> {
+    if (!this.socket) return { ok: false, error: '未连接' }
+    return emitWithAck(this.socket, 'approval:approverSet', payload)
+  }
+
   // ─── 打卡（公司隔离）─────────
   /** 打卡：payload 带 companyId + 可选 mac；服务端用连接 IP 校验白名单 */
   async checkinCreate(payload: Record<string, unknown>): Promise<Ack> {

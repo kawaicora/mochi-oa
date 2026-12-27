@@ -230,6 +230,9 @@ export const IpcChannels = {
   // 审批设置（公司默认审批抄送人）
   serverApprovalSettingsGet: 'server:approval:settings:get',
   serverApprovalSettingsSet: 'server:approval:settings:set',
+  // 公司级审批人名单（所有审批通用的可审批人员）
+  serverApproverListGet: 'server:approval:approver:get',
+  serverApproverListSet: 'server:approval:approver:set',
   // 网络申请（代理）
   serverProxyCreate: 'server:proxy:create',
   serverProxyList: 'server:proxy:list',

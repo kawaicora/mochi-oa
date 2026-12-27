@@ -61,6 +61,32 @@ async function saveApprovalSettings(): Promise<void> {
   } catch (e) { console.error('[审批设置] 保存失败', e); promptMsg.value = '保存失败' }
 }
 
+// ── 审批人名单：管理公司所有审批通用的可审批人员（owner/admin 可）──
+const showApproverList = ref(false)
+const approverList = ref<number[]>([])
+async function openApproverList(): Promise<void> {
+  companyMenu.value = false
+  const c = app.activeCompany
+  if (!c) return
+  approverList.value = []
+  showApproverList.value = true
+  try {
+    const ack = await window.pantry.serverApproverListGet(c.id)
+    const ids = (ack.data as { userIds?: number[] })?.userIds
+    if (ack.ok && Array.isArray(ids)) approverList.value = ids
+  } catch (e) { console.error('[审批人名单] 加载失败', e) }
+}
+async function saveApproverList(): Promise<void> {
+  const c = app.activeCompany
+  if (!c) return
+  try {
+    const ack = await window.pantry.serverApproverListSet({ companyId: c.id, userIds: JSON.parse(JSON.stringify(approverList.value)) })
+    if (!ack.ok) { promptMsg.value = ack.error || '保存失败'; return }
+    promptMsg.value = '审批人名单已保存'
+    showApproverList.value = false
+  } catch (e) { console.error('[审批人名单] 保存失败', e); promptMsg.value = '保存失败' }
+}
+
 // 公司审批提示音：按公司范围覆盖，缺省回退全局消息音
 const companyScope = computed(() => app.activeCompany ? { kind: 'company' as const, id: app.activeCompany.id } : undefined)
 function companySoundPath(): string {
@@ -371,6 +397,7 @@ const deptGroups = computed(() => (props.deptId == null ? [] : app.groups.filter
             <div v-if="companyMenu" class="company-menu" @click.stop>
               <button class="cm-item" @click="goCompanySettings"><i class="fas fa-clock"></i> 考勤设置</button>
               <button class="cm-item" @click="openApprovalSettings"><i class="fas fa-users"></i> 审批设置</button>
+              <button class="cm-item" @click="openApproverList"><i class="fas fa-user-check"></i> 审批人列表</button>
               <button class="cm-item" @click="toggleJobEnabled"><i class="fas fa-id-badge"></i> 职位模块：{{ app.jobEnabled ? '已开启' : '已关闭' }}</button>
               <button class="cm-item" @click="changeCompanyLogo"><i class="fas fa-image"></i> 公司logo修改</button>
               <template v-if="app.isOwner">
@@ -609,6 +636,24 @@ const deptGroups = computed(() => (props.deptId == null ? [] : app.groups.filter
         <div class="modal-foot">
           <button class="dt-btn" @click="showApprovalSettings = false">取消</button>
           <button class="dt-btn dt-btn-primary" @click="saveApprovalSettings">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 审批人列表：公司所有审批通用的可审批人员（owner/admin） -->
+    <div v-if="showApproverList" class="modal-mask" @click.self="showApproverList = false">
+      <div class="modal">
+        <div class="modal-head">审批人列表</div>
+        <div class="modal-body">
+          <p class="modal-desc">公司内具备审批资格的人员：本名单成员在所有审批（考勤/报销/垫付/上网申请）中均可审批；公司管理员与全局管理员恒可审批，不在此名单内也有效。</p>
+          <div style="margin-top: 12px">
+            <div style="font-size: 13px; color: var(--dt-text-2); margin-bottom: 6px">可审批人员</div>
+            <CompanyContactPicker v-model="approverList" title="选择审批人" placeholder="选择审批人" />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="dt-btn" @click="showApproverList = false">取消</button>
+          <button class="dt-btn dt-btn-primary" @click="saveApproverList">保存</button>
         </div>
       </div>
     </div>

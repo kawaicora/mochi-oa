@@ -53,6 +53,7 @@ const app = useAppStore()
 const server = useServerStore()
 const companyId = computed(() => app.activeCompanyId)
 const meId = computed(() => server.state.userId ?? 0)
+const meIsServerAdmin = computed(() => app.members.find((m) => m.userId === meId.value)?.serverAdmin === true)
 // 卡片 byNick：当前用户昵称（失败兜底用 username）
 const myNick = computed(() => app.members.find((m) => m.userId === meId.value)?.nick || server.state.username || '我')
 
@@ -60,6 +61,8 @@ const myNick = computed(() => app.members.find((m) => m.userId === meId.value)?.
 const reason = ref('')
 const durationDays = ref(7)
 const approverIds = ref<number[]>([])
+// 公司审批人名单（审批人候选白名单；owner/admin/serverAdmin 豁免）
+const approverList = ref<number[]>([])
 const approverOpen = ref(false)
 const card = ref(false) // 以消息发送
 const err = ref('')
@@ -72,9 +75,18 @@ const myTab = ref<'mine' | 'todo'>('mine')
 const selected = ref<ProxyReq | null>(null)
 // 审批操作可见性（纯逻辑见 utils/approval）：pending 且（管理员 或 我是单人审批人 approverId）
 function canAct(r: ProxyReq): boolean {
-  return canActApproval({ status: r.status, meId: meId.value, approverId: r.approverId, isAdmin: app.isAdmin })
+  return canActApproval({ status: r.status, meId: meId.value, approverId: r.approverId, isAdmin: app.isAdmin, isServerAdmin: meIsServerAdmin.value, approverListIds: approverList.value })
 }
 function openDetail(r: ProxyReq): void { selected.value = r }
+// 拉取公司审批人名单（审批人候选白名单；失败/空则不限制候选范围）
+async function prefetchApprovers(): Promise<void> {
+  if (!companyId.value) return
+  try {
+    const ack = await window.pantry.serverApproverListGet(companyId.value)
+    const ids = (ack.data as { userIds?: number[] })?.userIds
+    if (ack.ok && Array.isArray(ids)) approverList.value = ids
+  } catch (e) { console.error('[上网申请] 读取审批人名单失败', e) }
+}
 const proxyOn = ref(!!localStorage.getItem('mochi:proxyActive'))
 const proxyMode = ref<'proxy' | 'tun'>('proxy') // 1 纯代理 / 2 TUN(sing-box)
 const lastProxy = ref<{ host: string; port: number } | null>(null)
@@ -217,6 +229,7 @@ onMounted(async () => {
     needsRelay.value = (n.data as { needsRelay?: boolean } | undefined)?.needsRelay !== false
   } catch { needsRelay.value = true }
   await load()
+  void prefetchApprovers()
   // 自动创建本地中间商并接入已开通账号（账号密码不在界面展示）
   await app.ensureAutoProxy()
   proxyOn.value = !!localStorage.getItem('mochi:proxyActive')
@@ -268,7 +281,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <CompanyContactPicker v-model="approverIds" :open="approverOpen" @update:open="approverOpen = $event" controlled title="选择审批人" />
+    <CompanyContactPicker v-model="approverIds" :allowed-user-ids="approverList" :open="approverOpen" @update:open="approverOpen = $event" controlled title="选择审批人" />
 
     <!-- 列表 -->
     <div class="pv-list">
