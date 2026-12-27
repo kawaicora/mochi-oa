@@ -12,7 +12,7 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { tmpdir } from 'node:os'
-import { writeFileSync, unlinkSync } from 'node:fs'
+import { writeFileSync, unlinkSync, readFileSync } from 'node:fs'
 
 const execFileAsync = promisify(execFile)
 
@@ -23,6 +23,11 @@ export interface ElevatedResult {
   /** 用户取消了 UAC / 认证对话框 */
   cancelled?: boolean
   error?: string
+}
+
+/** 提权执行结果（带回传子进程输出与退出码，用于诊断清理失败原因）。 */
+export interface ElevatedCaptureResult extends ElevatedResult {
+  exitCode?: number
 }
 
 /** 检查当前进程是否已有管理员/root 权限 */
@@ -98,6 +103,41 @@ exit $p.ExitCode
     }
     return { ok: false, error: msg }
   }
+}
+
+/** Windows：提权执行目标命令并回传子进程 stdout/stderr/退出码（诊断清理失败原因用）。 */
+async function winElevatedCapture(args: string[], opts?: { cwd?: string }): Promise<ElevatedCaptureResult> {
+  const quoted = args.map((a) => `'${a.replace(/'/g, "''")}'`).join(',')
+  const outFile = tmpdir() + '\\mochi-oa-elev-out.txt'
+  const errFile = tmpdir() + '\\mochi-oa-elev-err.txt'
+  try { unlinkSync(outFile) } catch { /* ignore */ }
+  try { unlinkSync(errFile) } catch { /* ignore */ }
+  const psScript = `
+$p = Start-Process -FilePath '${args[0]}' -ArgumentList ${quoted} -Verb RunAs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput '${outFile}' -RedirectStandardError '${errFile}'
+exit $p.ExitCode
+`.trim()
+  try {
+    const code = await new Promise<number | null>((resolve) => {
+      execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], { cwd: opts?.cwd, windowsHide: true, timeout: 30000 }, (err) => {
+        resolve(err && typeof err === 'object' && 'code' in err ? Number((err as { code?: number | string }).code) : 0)
+      })
+    })
+    let stdout = ''; let stderr = ''
+    try { stdout = readFileSync(outFile, 'utf8') } catch { /* ignore */ }
+    try { stderr = readFileSync(errFile, 'utf8') } catch { /* ignore */ }
+    return { ok: code === 0, stdout, stderr, exitCode: code ?? 0 }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    if (/cancel|操作已被用户取消|running this command/i.test(msg)) return { ok: false, cancelled: true, error: '用户取消了管理员授权' }
+    return { ok: false, error: msg }
+  }
+}
+
+/** 提权执行并回传子进程输出与退出码；非 Windows 沿用提权结果（不捕获输出）。 */
+export async function runElevatedCapture(args: string[], opts?: { cwd?: string }): Promise<ElevatedCaptureResult> {
+  if (process.platform === 'win32') return winElevatedCapture(args, opts)
+  const r = await runElevated(args, opts)
+  return { ok: r.ok, stdout: r.stdout, stderr: r.stderr, error: r.error, cancelled: r.cancelled }
 }
 
 // ─── Linux：pkexec（桌面 Polkit）/ sudo ──────────────────
