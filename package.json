@@ -23,6 +23,7 @@
     ],
     "win": {
       "icon": "resources\\mochi_256.png",
+      "requestedExecutionLevel": "requireAdministrator",
       "target": [
         {
           "target": "nsis",

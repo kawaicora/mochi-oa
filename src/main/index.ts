@@ -17,7 +17,7 @@ import { setupTray, destroyTray, stopFlashTray } from './tray'
 import { notify as notifyManager, initNotifManager } from './notif'
 import { readBranding, brandingIconPath } from './branding'
 import { getAutoLaunch, setAutoLaunch, launchedHidden } from './auto-launch'
-import { isElevated } from './elevate'
+import { isElevated, relaunchSelfElevated } from './elevate'
 import { logMainError, logRendererConsole, patchConsoleToFile } from './log-helper'
 import { checkUpdateJoin } from './check-update'
 import { resolveStartupServer } from './server-probe'
@@ -217,6 +217,16 @@ async function ensureStartupServerReachable(): Promise<void> {
 }
 
 app.whenReady().then(() => {
+  // 强制管理员兜底：Windows 下当前实例非提权时，RunAs 重启为管理员实例后退出。
+  // 打包清单 requestedExecutionLevel 已在安装时要求管理员，此为 dev / 清单未生效场景的兜底。
+  if (process.platform === 'win32' && !isElevated()) {
+    if (relaunchSelfElevated()) {
+      app.exit(0)
+      return
+    }
+    console.warn('[elevated] 自我提权重起未生效，继续以普通权限运行')
+  }
+
   // 媒体/通知权限：macOS / Linux 明确放行摄像头、麦克风、通知等，其余拒绝并记日志；Windows 保持默认行为不动。
   // 不注册处理器时，非 Windows 端 getUserMedia 可能被 Electron 默认拦截，到不了系统授权弹窗。
   registerPermissionHandlers()
