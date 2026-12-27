@@ -36,6 +36,9 @@ let tunExePath = ''
 const SING_VERSION = '1.14.3'
 /** TUN 虚拟网卡内网地址（校验网卡是否创建以此地址是否出现在接口上为准）。 */
 const TUN_INET4 = '172.19.0.1/30'
+/** TUN 网卡 IPv4 地址与掩码（兜底静态绑地址用）。 */
+const TUN_INET4_ADDR = '172.19.0.1'
+const TUN_INET4_MASK = '255.255.255.252'
 const TUN_IF_NAME = 'mochi-tun'
 
 /** TUN 配置/日志目录：放 userData 稳定目录，提权后的进程也能稳定读取（不依赖被清理/重定向的临时目录）。 */
@@ -195,26 +198,17 @@ function buildConfig(remote: TunTarget): string {
   return JSON.stringify(config, null, 2)
 }
 
-/** 判断现有 TUN 是否为本软件创建且仍在运行（我方网卡 + 我方进程同时命中）。 */
-async function oursTunRunning(): Promise<boolean> {
-  const adapter = await oursAdapterPresent()
-  if (!adapter) return false
-  if (process.platform === 'win32') return winSingBoxRunning()
-  return !!tunProc
-}
-
-/** 启动 TUN 全局代理。Windows 提权（UAC），macOS 提权（osascript），Linux 需 root。 */
+/** 启动 TUN 全局代理（setup 阶段）：先完整 destroy 旧进程/残留网卡，再建网卡、启动进程、绑 IP。 */
 export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?: string }> {
   const host = (t.host || '').trim()
   const port = Number(t.port)
   if (!host || !port) return { ok: false, error: '代理地址不完整' }
 
-  // 归属判断：已有我方 TUN 在运行就直接沿用，不重复拉起；第三方网卡/进程保留不动。
-  if (await oursTunRunning()) {
-    console.log('[tun] 已有我方 TUN 在运行，直接复用')
-    return { ok: true }
+  // setup 第一步：完整 destroy——停止旧 sing-box 并删除残留 TUN 网卡；重连也先删后建，不复用旧设备。
+  const destroyed = await stopTunProxy()
+  if (!destroyed.ok) {
+    return { ok: false, error: '停止旧 TUN 失败：' + (destroyed.error || '未知错误') }
   }
-  await stopTunProxy() // 仅清理我方残留（归属守卫，不碰第三方）
   const leftover = await removeOursAdapter() // 兜底：上次异常退出残留的 wintun 网卡，先删再建，避免同名冲突
   if (!leftover.ok) {
     return { ok: false, error: '残留 TUN 网卡未释放，无法创建虚拟网卡' + (leftover.detail ? '：' + leftover.detail : '，请重启电脑后重试') }
@@ -255,12 +249,20 @@ export async function startTunProxy(t: TunTarget): Promise<{ ok: boolean; error?
     return started
   }
 
-  // 必须确认 TUN 虚拟网卡已真正创建（Windows/macOS 同口径）：在接口上等待 TUN 内网地址出现。
+  // 必须确认 TUN 虚拟网卡已真正创建（网卡名出现 + 进程存活）。
   const up = await waitTunUp(4000)
   if (!up) {
     const tail = readLogTail()
     await stopTunProxy()
     return { ok: false, error: 'TUN 虚拟网卡未创建（需管理员/root 权限或 wintun 驱动）' + (tail ? '：' + tail : '，已回滚') }
+  }
+
+  // 复核/兜底绑定 IPv4 地址：sing-box 自动配地址失败时，用 netsh 静态绑定，再复核地址是否落上接口。
+  const addr = await ensureAdapterAddress()
+  if (!(await oursAdapterPresent())) {
+    const tail = readLogTail()
+    await stopTunProxy()
+    return { ok: false, error: 'TUN 网卡未绑定 IPv4 地址' + (addr.detail ? '：' + addr.detail : '') + (tail ? '；日志：' + tail : '，已回滚') }
   }
 
   // TUN 接管全流量：清掉本机可能残留的我方系统 HTTP 代理（第三方代理由系统代理守卫保留不动）。
@@ -342,7 +344,7 @@ function adapterNamePresent(): Promise<boolean> {
 }
 
 /** 删除我方残留 TUN 网卡（归属守卫：仅我方接口名）。
- *  分层清理：杀残留进程 → Remove-NetAdapter → PnP 卸载孤儿设备 → netsh 兜底；回传真实报错。
+ *  分层清理：先确认进程在则强杀 → 禁用网卡/清地址 → PnP 卸载孤儿设备；回传真实报错。
  *  返回 ok=false 表示网卡仍残留，调用方应阻断启动，避免复用断开的旧设备误判就绪。 */
 async function removeOursAdapter(): Promise<{ ok: boolean; detail: string }> {
   const present = await adapterNamePresent()
@@ -351,18 +353,19 @@ async function removeOursAdapter(): Promise<{ ok: boolean; detail: string }> {
 
   let detail = ''
   if (process.platform === 'win32') {
-    const addr = TUN_INET4.split('/')[0]
     const ps = [
       `$name = '${TUN_IF_NAME}'`,
-      `taskkill /F /IM sing-box.exe 2>$null`,
+      `if (Get-Process sing-box -ErrorAction SilentlyContinue) { taskkill /F /IM sing-box.exe 2>$null }`,
       `$errs = @()`,
       `try { Disable-NetAdapter -Name $name -Confirm:$false -ErrorAction Stop } catch { $errs += $_.Exception.Message }`,
       `netsh interface set interface name="$name" admin=disable 2>$null`,
-      `netsh interface ip delete address name="$name" addr=${addr} 2>$null`,
-      `$target = Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -eq $name }`,
-      `$target | ForEach-Object { try { pnputil /remove-device "$($_.InstanceId)" 2>$null } catch { $errs += $_.Exception.Message } }`,
-      `if (-not $target) { $errs += 'PnP 未匹配到网卡；现有 Net 设备: ' + ((Get-PnpDevice -Class Net | ForEach-Object FriendlyName) -join ',') }`,
-      `if ($errs.Count) { $errs -join ' | ' }`
+      `netsh interface ip delete address name="$name" addr=${TUN_INET4_ADDR} 2>$null`,
+      `$devs = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue)`,
+      `$target = @($devs | Where-Object { $_.FriendlyName -eq $name -or $_.InstanceId -match [regex]::Escape($name) })`,
+      `foreach ($d in $target) { try { pnputil /remove-device "$($d.InstanceId)" 2>$null } catch { $errs += $_.Exception.Message } }`,
+      `$list = ($devs | ForEach-Object { $_.FriendlyName + ' [' + $_.InstanceId + ']' }) -join '; '`,
+      `if (-not $target) { $errs += 'PnP 未匹配到 ' + $name + '；现有 Net 设备: ' + $list }`,
+      `if ($errs.Count) { $errs -join ' | ' } else { $list }`
     ].join('; ')
     const r = await runElevatedCapture(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps])
     detail = (r.stderr || r.stdout || r.error || '').trim().slice(0, 300)
@@ -384,7 +387,6 @@ async function removeOursAdapter(): Promise<{ ok: boolean; detail: string }> {
 /** 判断现有 TUN 网卡是否为本软件创建（我方接口名 + 我方内网地址同时命中才算）。 */
 function oursAdapterPresent(): Promise<boolean> {
   return new Promise((resolve) => {
-    const addr = TUN_INET4.split('/')[0]
     const done = (ok: boolean) => resolve(ok)
     if (process.platform === 'win32') {
       winAdapterByName(TUN_IF_NAME).then((byName) => {
@@ -392,27 +394,53 @@ function oursAdapterPresent(): Promise<boolean> {
         const { execFile } = require('node:child_process') as typeof import('node:child_process')
         execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
           if (err) return done(false)
-          done(stdout.includes(TUN_IF_NAME) && stdout.includes(addr))
+          done(stdout.includes(TUN_IF_NAME) && stdout.includes(TUN_INET4_ADDR))
         })
       })
     } else if (process.platform === 'darwin') {
       const { exec } = require('node:child_process') as typeof import('node:child_process')
-      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(addr)))
+      exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(TUN_INET4_ADDR)))
     } else {
       const { exec } = require('node:child_process') as typeof import('node:child_process')
-      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(addr)))
+      exec('ip -4 addr show', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME) && stdout.includes(TUN_INET4_ADDR)))
     }
   })
 }
 
-/** 轮询等待 TUN 网卡创建，超时（ms）内未出现我方地址则判定失败。
- *  除网卡地址外，还要求 sing-box 进程存活（提权 detach 场景用 tasklist 校验），避免残留旧网卡被误判为就绪。 */
+/** 查询网卡上是否已绑定我方 IPv4 地址（Windows 走 netsh；非 Windows 视为已由 sing-box 配好）。 */
+function adapterHasAddress(): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') return resolve(true)
+    const { execFile } = require('node:child_process') as typeof import('node:child_process')
+    execFile('netsh', ['interface', 'ipv4', 'show', 'addresses'], (err, stdout) => {
+      if (err) return resolve(false)
+      resolve(stdout.includes(TUN_IF_NAME) && stdout.includes(TUN_INET4_ADDR))
+    })
+  })
+}
+
+/** 兜底绑定 TUN 网卡 IPv4 地址：接口已带我方地址则跳过；否则提权用 netsh 静态绑定。
+ *  wintun 为点到点链路，不写网关（默认路由由 auto_route 路由表实现）。 */
+async function ensureAdapterAddress(): Promise<{ ok: boolean; detail: string }> {
+  if (process.platform !== 'win32') return { ok: true, detail: '' }
+  if (await adapterHasAddress()) return { ok: true, detail: '' }
+  console.log('[tun] 网卡未绑定 IPv4 地址，兜底静态绑定 ' + TUN_INET4_ADDR)
+  const r = await runElevatedCapture([
+    'netsh', 'interface', 'ip', 'set', 'address',
+    `name=${TUN_IF_NAME}`, 'static', TUN_INET4_ADDR, TUN_INET4_MASK
+  ])
+  const detail = (r.stderr || r.stdout || r.error || '').trim().slice(0, 200)
+  return { ok: r.ok, detail }
+}
+
+/** 轮询等待 TUN 网卡出现，超时（ms）内未出现网卡名或进程已退出则判定失败。
+ *  就绪判定只要求网卡名在 + sing-box 进程存活；IPv4 地址由 ensureAdapterAddress 兜底绑定后单独复核。 */
 async function waitTunUp(timeoutMs: number): Promise<boolean> {
   const start = Date.now()
   while (Date.now() - start < timeoutMs) {
-    const up = await oursAdapterPresent()
+    const iface = await adapterNamePresent()
     const alive = !!tunProc || (process.platform === 'win32' && await winSingBoxRunning())
-    if (up && alive) return true
+    if (iface && alive) return true
     await new Promise((r) => setTimeout(r, 300))
   }
   return false
@@ -438,35 +466,48 @@ function waitProcExit(p: ChildProcess | null, ms: number): Promise<void> {
   })
 }
 
-/** 停止 TUN 代理：kill sing-box 并校验进程退出（Windows taskkill 后轮询，Unix 等退出事件兜底 SIGKILL）。
- *  归属守卫：仅当我方持有进程句柄，或我方 TUN 网卡地址仍在接口上时才清理；否则视为第三方程序，跳过不杀。 */
+/** destroy 阶段：停止 sing-box 进程并删除 TUN 网卡。
+ *  分步存在性判断：先查进程在不在、再查网卡在不在；不存在的步骤直接跳过，不盲目 kill / 卸载设备。
+ *  归属按我方专属接口名 mochi-tun 判定（不要求残留地址还在）；第三方网卡名字不同，不会误伤。 */
 export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; skipped?: boolean }> {
-  const oursRunning = !!tunProc || await oursAdapterPresent()
-  if (!oursRunning) {
+  const procAlive = !!tunProc || (process.platform === 'win32' && await winSingBoxRunning())
+  const adapterPresent = await adapterNamePresent()
+  if (!procAlive && !adapterPresent) {
     tunProc = null
     if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
-    console.log('[tun] 未检测到我方 TUN 网卡/进程，跳过清理（保留第三方代理）')
+    console.log('[tun] 未检测到我方 TUN 进程/网卡，跳过清理（保留第三方代理）')
     return { ok: true, skipped: true }
   }
   try {
     if (process.platform === 'win32') {
-      const { execFile } = require('node:child_process') as typeof import('node:child_process')
-      const kill = () => new Promise<void>((res) => { execFile('taskkill', ['/IM', 'sing-box.exe', '/F'], () => res()) })
-      await kill()
-      // 轮询等待进程退出，最多 ~1.6s；仍存活则再强杀一次
-      for (let i = 0; i < 8; i++) {
-        if (!(await winSingBoxRunning())) break
-        await new Promise((r) => setTimeout(r, 200))
-      }
-      if (await winSingBoxRunning()) {
+      // 第一步：停进程（仅当进程确实在运行）
+      if (procAlive) {
+        const { execFile } = require('node:child_process') as typeof import('node:child_process')
+        const kill = () => new Promise<void>((res) => { execFile('taskkill', ['/IM', 'sing-box.exe', '/F'], () => res()) })
         await kill()
-        await new Promise((r) => setTimeout(r, 200))
+        // 轮询等待进程退出，最多 ~1.6s；仍存活则再强杀一次
+        for (let i = 0; i < 8; i++) {
+          if (!(await winSingBoxRunning())) break
+          await new Promise((r) => setTimeout(r, 200))
+        }
+        if (await winSingBoxRunning()) {
+          await kill()
+          await new Promise((r) => setTimeout(r, 200))
+        }
+        if (await winSingBoxRunning()) {
+          tunProc = null
+          if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
+          console.error('[tun] sing-box 进程仍在运行，TUN 网卡可能未释放')
+          return { ok: false, error: 'sing-box 进程仍在运行，TUN 网卡可能未释放' }
+        }
       }
-      const still = await winSingBoxRunning()
       tunProc = null
       if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
-      if (still) { console.error('[tun] sing-box 进程仍在运行，TUN 网卡可能未释放') ; return { ok: false, error: 'sing-box 进程仍在运行，TUN 网卡可能未释放' } }
-      await removeOursAdapter()
+      // 第二步：删网卡（仅当网卡确实存在）；删不干净回传错误，由 setup 阶段阻断重建。
+      if (adapterPresent) {
+        const leftover = await removeOursAdapter()
+        if (!leftover.ok) return { ok: false, error: '残留 TUN 网卡未释放' + (leftover.detail ? '：' + leftover.detail : '') }
+      }
       console.log('[tun] 已停止 TUN 代理，进程已退出')
       return { ok: true }
     }
@@ -479,7 +520,10 @@ export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; ski
     }
     tunProc = null
     if (tunConfigPath && existsSync(tunConfigPath)) { try { rmSync(tunConfigPath, { force: true }) } catch { /* ignore */ } }
-    await removeOursAdapter()
+    if (adapterPresent) {
+      const leftover = await removeOursAdapter()
+      if (!leftover.ok) return { ok: false, error: '残留 TUN 网卡未释放' + (leftover.detail ? '：' + leftover.detail : '') }
+    }
     console.log('[tun] 已停止 TUN 代理，进程已退出')
     return { ok: true }
   } catch (e) {
@@ -489,3 +533,7 @@ export async function stopTunProxy(): Promise<{ ok: boolean; error?: string; ski
 }
 
 export function getTunActive(): boolean { return !!tunProc }
+
+/** 阶段化别名：tunSetup = 建网卡 / 启动进程 / 绑 IP；tunDestroy = 停进程 / 删网卡。 */
+export const tunSetup = startTunProxy
+export const tunDestroy = stopTunProxy

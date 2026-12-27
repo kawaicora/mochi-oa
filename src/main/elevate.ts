@@ -81,6 +81,14 @@ export async function spawnElevatedDetached(exe: string, args: string[], opts?: 
 
 // ─── Windows：PowerShell Start-Process -Verb RunAs ──────
 async function winElevated(args: string[], opts?: { cwd?: string }): Promise<ElevatedResult> {
+  // 主进程已提权：直接同上下文执行，不再 Start-Process RunAs 重复弹 UAC。
+  if (isElevated()) {
+    return new Promise((resolve) => {
+      execFile(args[0], args.slice(1), { windowsHide: true, cwd: opts?.cwd, timeout: 30000 }, (err) => {
+        resolve(err ? { ok: false, error: err.message } : { ok: true })
+      })
+    })
+  }
   // 把命令包装成 PowerShell 脚本，用 -Verb RunAs 提权
   // Start-Process -Wait 等待结束，-PassThru 返回进程对象
   const quoted = args.map((a) => `'${a.replace(/'/g, "''")}'`).join(',')
@@ -107,6 +115,15 @@ exit $p.ExitCode
 
 /** Windows：提权执行目标命令并回传子进程 stdout/stderr/退出码（诊断清理失败原因用）。 */
 async function winElevatedCapture(args: string[], opts?: { cwd?: string }): Promise<ElevatedCaptureResult> {
+  // 主进程已提权：直接同上下文执行，不再 Start-Process RunAs 重复弹 UAC。
+  if (isElevated()) {
+    return new Promise((resolve) => {
+      execFile(args[0], args.slice(1), { windowsHide: true, cwd: opts?.cwd }, (err, stdout, stderr) => {
+        const code = err && typeof err === 'object' && 'code' in err ? Number((err as { code?: number | string }).code) : 0
+        resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || ''), exitCode: code, error: err ? err.message : undefined })
+      })
+    })
+  }
   const quoted = args.map((a) => `'${a.replace(/'/g, "''")}'`).join(',')
   const outFile = tmpdir() + '\\mochi-oa-elev-out.txt'
   const errFile = tmpdir() + '\\mochi-oa-elev-err.txt'
@@ -130,6 +147,26 @@ exit $p.ExitCode
     const msg = e instanceof Error ? e.message : String(e)
     if (/cancel|操作已被用户取消|running this command/i.test(msg)) return { ok: false, cancelled: true, error: '用户取消了管理员授权' }
     return { ok: false, error: msg }
+  }
+}
+
+/**
+ * Windows：以管理员重启当前应用（RunAs），作为非提权实例的自我提权兜底。
+ * 打包后 process.execPath 为主 exe；dev 下为 electron.exe，argv[1] 为入口脚本。
+ * 成功拉起返回 true；用户取消 UAC / 失败返回 false。
+ */
+export function relaunchSelfElevated(): boolean {
+  if (process.platform !== 'win32') return false
+  const exe = process.execPath
+  const args = process.argv.slice(1)
+  const psQuote = (s: string): string => `'${s.replace(/'/g, "''")}'`
+  const argLine = args.map(psQuote).join(',')
+  const ps = `Start-Process -FilePath ${psQuote(exe)} -ArgumentList ${argLine} -Verb RunAs`
+  try {
+    execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true })
+    return true
+  } catch {
+    return false
   }
 }
 
