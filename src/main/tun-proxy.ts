@@ -191,7 +191,10 @@ function buildConfig(remote: TunTarget): string {
       auto_detect_interface: true,
       default_domain_resolver: 'local',
       rules: [
-        { action: 'hijack-dns' },
+        // 与官方基础 TUN 示例对齐：先嗅探协议；hijack-dns 必须限定 protocol:dns，
+        // 否则无条件的 hijack-dns 会把非 DNS 的 TCP 会话一并劫持到 DNS 模块，导致 TCP 不出站。
+        { action: 'sniff' },
+        { protocol: 'dns', action: 'hijack-dns' },
         { ip_is_private: true, action: 'route', outbound: 'direct' }
       ],
       final: PROXY_OUTBOUND_TAG
