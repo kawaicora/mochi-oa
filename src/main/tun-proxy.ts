@@ -175,14 +175,16 @@ function buildConfig(remote: TunTarget): string {
   const tunAddr = [TUN_INET4]
   const dns = buildDns(remote)
   const config = {
-    log: { level: 'info', output: tunLogPath() },
+    // 日志档位：sing-box 合法枚举为 trace/debug/info/warn/error/fatal/panic，无 verbose；
+    // 「verbose 详细档」映射为最细的 trace（保留栈组装、路由命中、出站拨号细节，便于定位 TCP 不出站）。
+    log: { level: 'trace', output: tunLogPath() },
     dns: {
       servers: dns.servers,
       final: dns.final,
       strategy: 'ipv4_only'
     },
     inbounds: [
-      { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'gvisor', mtu: 1500 }
+      { type: 'tun', tag: 'tun-in', interface_name: TUN_IF_NAME, address: tunAddr, auto_route: true, strict_route: true, stack: 'system', mtu: 1500 }
     ],
     outbounds: [proxyOutbound(remote), { type: 'direct', tag: 'direct' }],
     route: {
@@ -327,12 +329,37 @@ function winAdapterByName(name: string): Promise<boolean> {
   })
 }
 
-/** 仅按我方专属接口名检测 TUN 网卡是否存在（不要求地址，兼容残留地址已丢失的场景）。 */
+/** Windows：扫 PnP Net 设备，找我方专属接口名命中的残留 wintun 设备。
+ *  归属守卫：只认 mochi-tun 这个我方名字，第三方 wintun（Clash/Mullvad 等）名字不同，不误伤。 */
+function winPnpOursDevices(): Promise<Array<{ id: string; name: string }>> {
+  return new Promise((resolve) => {
+    const ps = [
+      `$devs = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue)`,
+      `$target = @($devs | Where-Object { $_.FriendlyName -eq '${TUN_IF_NAME}' -or $_.InstanceId -match [regex]::Escape('${TUN_IF_NAME}') })`,
+      `$target | ForEach-Object { $_.InstanceId + '||' + $_.FriendlyName }`
+    ].join('; ')
+    execFile('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true }, (err, stdout) => {
+      if (err) return resolve([])
+      const list = stdout.trim().split(/\r?\n/).filter(Boolean).map((line) => {
+        const [id, name] = line.split('||')
+        return { id: id || '', name: name || '' }
+      })
+      resolve(list)
+    })
+  })
+}
+
+/** 仅按我方专属接口名检测 TUN 网卡是否存在（不要求地址，兼容残留地址已丢失的场景）。
+ *  Windows 双口径：Get-NetAdapter 名字 ∪ PnP 设备；孤儿 wintun 未被 NetAdapter 列出时，PnP 仍能兜底命中。 */
 function adapterNamePresent(): Promise<boolean> {
   return new Promise((resolve) => {
     const done = (ok: boolean) => resolve(ok)
     if (process.platform === 'win32') {
-      winAdapterByName(TUN_IF_NAME).then(done)
+      winAdapterByName(TUN_IF_NAME).then(async (byName) => {
+        if (byName) return done(true)
+        const pnp = await winPnpOursDevices()
+        done(pnp.length > 0)
+      })
     } else if (process.platform === 'darwin') {
       const { exec } = require('node:child_process') as typeof import('node:child_process')
       exec('ifconfig', (err, stdout) => done(!err && stdout.includes(TUN_IF_NAME)))
@@ -347,9 +374,16 @@ function adapterNamePresent(): Promise<boolean> {
  *  分层清理：先确认进程在则强杀 → 禁用网卡/清地址 → PnP 卸载孤儿设备；回传真实报错。
  *  返回 ok=false 表示网卡仍残留，调用方应阻断启动，避免复用断开的旧设备误判就绪。 */
 async function removeOursAdapter(): Promise<{ ok: boolean; detail: string }> {
-  const present = await adapterNamePresent()
-  if (!present) return { ok: true, detail: '' }
-  console.log('[tun] 检测到残留 TUN 网卡，先删除后重建：' + TUN_IF_NAME)
+  // Windows 双口径：先扫 PnP 找我方残留设备；NetAdapter 未列出的孤儿 wintun 也能命中。
+  let pnpTargets: Array<{ id: string; name: string }> = []
+  if (process.platform === 'win32') {
+    pnpTargets = await winPnpOursDevices()
+    if (pnpTargets.length === 0) return { ok: true, detail: '' }
+    console.log('[tun] 检测到残留 TUN 网卡，先删除后重建：' + TUN_IF_NAME)
+  } else {
+    if (!(await adapterNamePresent())) return { ok: true, detail: '' }
+    console.log('[tun] 检测到残留 TUN 网卡，先删除后重建：' + TUN_IF_NAME)
+  }
 
   let detail = ''
   if (process.platform === 'win32') {
