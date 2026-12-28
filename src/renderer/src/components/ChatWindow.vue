@@ -14,6 +14,7 @@ import type { ServerChatMessage, ConversationItem, ServerGroupMember, EmojiItem,
 import { convKey, type NotifyScope } from '../utils/notify-manager'
 import { isNearBottom, readPositionToReport, mergeReadPosition } from '../utils/read-receipt'
 import { fileNameOf } from '../utils/file-transfer'
+import { fmtHuman } from '../utils/time'
 import { setProxyDeepLink } from '../utils/proxy-deeplink'
 import { setExpenseDeepLink } from '../utils/expense-deeplink'
 import { setAdvanceDeepLink } from '../utils/advance-deeplink'
@@ -404,10 +405,9 @@ function onVisibilityChange(): void {
   if (document.visibilityState === 'visible') scheduleReadFlush()
 }
 
+/** 消息时间：今天 HH:mm / 昨天 HH:mm / 更早 yyyy-MM-dd HH:mm（入参为毫秒时间戳） */
 function fmtTime(ts: number): string {
-  const d = new Date(ts)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return fmtHuman(ts)
 }
 
 interface ResolvedCard { kind: ApprovalCardKind; data: ParsedApprovalCard }
@@ -676,25 +676,32 @@ interface DropItem {
   name: string
 }
 
-/** 拖拽内容里是否含文件（拖动选中文字时 types 不含 Files） */
+/** 拖拽内容里是否含文件（拖动选中文字时不含 Files）。
+ * 注意：dragover 阶段 dataTransfer.files 常为空，优先看 types（大小写不敏感），再退到 items.kind。 */
 function dragHasFiles(e: DragEvent): boolean {
-  const types = e.dataTransfer?.types
-  if (!types) return false
-  return Array.prototype.indexOf.call(types, 'Files') >= 0
+  const dt = e.dataTransfer
+  if (!dt) return false
+  const types = Array.prototype.map.call(dt.types ?? [], (t: unknown) => String(t).toLowerCase())
+  if (types.indexOf('files') >= 0) return true
+  const items = dt.items ? Array.from(dt.items) : []
+  return items.some((it) => it.kind === 'file')
 }
 
 function onDragEnter(e: DragEvent): void {
-  if (!selected.value || !dragHasFiles(e)) return
+  if (!dragHasFiles(e)) return
+  // 先阻止默认行为，把面板变成有效投放目标（避免被浏览器/Electron 默认导航吞掉）
   e.preventDefault()
+  console.log('[drop] dragenter', { types: Array.from(e.dataTransfer?.types ?? []), items: e.dataTransfer?.items?.length ?? 0 })
+  if (!selected.value) return
   dragDepth += 1
   dragActive.value = true
 }
 
 function onDragOver(e: DragEvent): void {
-  if (!selected.value || !dragHasFiles(e)) return
+  if (!dragHasFiles(e)) return
   e.preventDefault()
   if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
-  if (!dragActive.value) dragActive.value = true
+  if (selected.value && !dragActive.value) dragActive.value = true
 }
 
 function onDragLeave(e: DragEvent): void {
@@ -704,8 +711,21 @@ function onDragLeave(e: DragEvent): void {
   if (dragDepth === 0) dragActive.value = false
 }
 
-/** 从拖放事件收集待发送项：文件取绝对路径，文件夹标记出来交给 sendFolder */
-function collectDropItems(e: DragEvent): DropItem[] {
+/** 优先从 File 对象取操作系统磁盘路径（Electron webUtils / 旧版 File.path），拿不到返回空串。 */
+function resolveDropOsPath(f: File): string {
+  try {
+    const r = window.pantry.pathForFile(f)
+    if (typeof r === 'string' && r) return r
+  } catch {
+    /* 落到旧版 File.path 兜底 */
+  }
+  const legacy = (f as File & { path?: string }).path
+  return typeof legacy === 'string' && legacy ? legacy : ''
+}
+
+/** 从拖放事件收集待发送项：文件取绝对路径，文件夹标记出来交给 sendFolder。
+ * OS 路径拿不到时，普通文件退回与粘贴一致的临时文件落盘兜底（缓冲经 IPC 写临时文件再上传）。 */
+async function collectDropItems(e: DragEvent): Promise<DropItem[]> {
   const dt = e.dataTransfer
   if (!dt) return []
   const files = Array.from(dt.files ?? [])
@@ -728,20 +748,22 @@ function collectDropItems(e: DragEvent): DropItem[] {
   const out: DropItem[] = []
   for (let i = 0; i < files.length; i++) {
     const f = files[i]
-    // pathForFile 应返回字符串；类型不符时回退到旧版 File.path，避免把对象当成路径
-    let path = ''
-    try {
-      const r = window.pantry.pathForFile(f)
-      if (typeof r === 'string') path = r
-    } catch {
-      path = ''
+    const isDir = dirFlags[i] === true
+    let path = resolveDropOsPath(f)
+    // 普通文件拿不到 OS 路径时，落临时文件兜底；文件夹不做缓冲兜底（后端需要真实目录路径枚举）
+    if (!path && !isDir) {
+      try {
+        const r = await window.pantry.writeTempFile({ name: f.name || `drop_${Date.now()}`, data: await f.arrayBuffer() })
+        if (r.ok && r.path) path = r.path
+      } catch {
+        path = ''
+      }
     }
     if (!path) {
-      const legacy = (f as File & { path?: string }).path
-      if (typeof legacy === 'string') path = legacy
+      console.warn('[drop] 无法解析拖放条目的路径', f.name, { type: f.type, isDir })
+      continue
     }
-    if (!path) continue
-    out.push({ path, isDir: dirFlags[i] === true, name: f.name })
+    out.push({ path, isDir, name: f.name })
   }
   return out
 }
@@ -752,7 +774,8 @@ async function onDrop(e: DragEvent): Promise<void> {
   dragActive.value = false
   if (!selected.value || sending.value) return
   e.preventDefault()
-  const items = collectDropItems(e)
+  const items = await collectDropItems(e)
+  console.log('[drop] drop', { collected: items.length, names: items.map((i) => i.name) })
   if (items.length === 0) {
     flashToast('未识别到可发送的文件')
     return
@@ -762,7 +785,7 @@ async function onDrop(e: DragEvent): Promise<void> {
     for (const it of items) {
       // 文件夹走 sendFolder（整目录打包上传），文件走 sendFile
       if (it.isDir) await app.sendFolder(it.path)
-      else await app.sendFile(it.path)
+      else await app.sendFile(it.path, '', it.name)
     }
   } finally {
     sending.value = false

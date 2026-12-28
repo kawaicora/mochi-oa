@@ -13,6 +13,7 @@ import {
   type ApprovalCardKind,
 } from '../utils/approval-card'
 import { fileNameOf } from '../utils/file-transfer'
+import { fmtHuman } from '../utils/time'
 import type { ServerChatMessage } from '@shared/server-types'
 
 const emit = defineEmits<{ close: [] }>()
@@ -78,10 +79,9 @@ function folderNameOf(content: string): string {
   return decodeURIComponent(content.split('/').pop() || '文件夹')
 }
 
+/** 消息时间：今天 HH:mm / 昨天 HH:mm / 更早 yyyy-MM-dd HH:mm（入参为毫秒时间戳） */
 function fmtTime(ts: number): string {
-  const d = new Date(ts)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return fmtHuman(ts)
 }
 
 /** 关键词过滤：正文 / 文件名 / 昵称（仅过滤当前已加载消息） */
