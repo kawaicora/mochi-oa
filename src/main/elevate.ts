@@ -150,26 +150,6 @@ exit $p.ExitCode
   }
 }
 
-/**
- * Windows：以管理员重启当前应用（RunAs），作为非提权实例的自我提权兜底。
- * 打包后 process.execPath 为主 exe；dev 下为 electron.exe，argv[1] 为入口脚本。
- * 成功拉起返回 true；用户取消 UAC / 失败返回 false。
- */
-export function relaunchSelfElevated(): boolean {
-  if (process.platform !== 'win32') return false
-  const exe = process.execPath
-  const args = process.argv.slice(1)
-  const psQuote = (s: string): string => `'${s.replace(/'/g, "''")}'`
-  const argLine = args.map(psQuote).join(',')
-  const ps = `Start-Process -FilePath ${psQuote(exe)} -ArgumentList ${argLine} -Verb RunAs`
-  try {
-    execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true })
-    return true
-  } catch {
-    return false
-  }
-}
-
 /** 提权执行并回传子进程输出与退出码；非 Windows 沿用提权结果（不捕获输出）。 */
 export async function runElevatedCapture(args: string[], opts?: { cwd?: string }): Promise<ElevatedCaptureResult> {
   if (process.platform === 'win32') return winElevatedCapture(args, opts)
