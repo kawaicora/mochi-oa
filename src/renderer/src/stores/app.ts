@@ -823,6 +823,8 @@ export const useAppStore = defineStore('app', () => {
       await switchCompany(first)
       await Promise.all([refreshGroups(), refreshFriends(), refreshConversations(), refreshGroupInvites(), refreshCompanyInvites()])
       ready.value = true
+      // 启动兜底：先清掉上次异常退出残留的 TUN 进程/网卡，再按已开通账号模式接入；无账号记录时也不留孤儿网卡。
+      await window.pantry.tunProxyClear().catch(() => {})
       // 启动后自动创建本地中间商并接入本人已开通且未过期的代理账号（凭据不落地到界面）
       void ensureAutoProxy()
       // 启动 1h 循环提醒：定时复查仍 pending 的审批，重新弹业务通知
