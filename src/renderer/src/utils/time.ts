@@ -37,10 +37,10 @@ export function fmtTime(iso: string | null | undefined): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-/** 人性化：今天 HH:mm / 昨天 HH:mm / 昨天之前 yyyy-MM-dd HH:mm */
-export function fmtHuman(iso: string | null | undefined): string {
-  if (!iso) return ''
-  const d = new Date(iso)
+/** 人性化：今天 HH:mm / 昨天 HH:mm / 昨天之前 yyyy-MM-dd HH:mm；入参支持 ISO 字符串或毫秒时间戳 */
+export function fmtHuman(iso: string | number | null | undefined): string {
+  if (iso === null || iso === undefined || iso === '') return ''
+  const d = new Date(iso as string | number)
   if (Number.isNaN(d.getTime())) return String(iso)
   const now = new Date()
   const startOfDay = (x: Date): number => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()

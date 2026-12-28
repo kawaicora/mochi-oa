@@ -14,6 +14,7 @@ import type { ServerChatMessage, ConversationItem, ServerGroupMember, EmojiItem,
 import { convKey, type NotifyScope } from '../utils/notify-manager'
 import { isNearBottom, readPositionToReport, mergeReadPosition } from '../utils/read-receipt'
 import { fileNameOf } from '../utils/file-transfer'
+import { fmtHuman } from '../utils/time'
 import { setProxyDeepLink } from '../utils/proxy-deeplink'
 import { setExpenseDeepLink } from '../utils/expense-deeplink'
 import { setAdvanceDeepLink } from '../utils/advance-deeplink'
@@ -404,10 +405,9 @@ function onVisibilityChange(): void {
   if (document.visibilityState === 'visible') scheduleReadFlush()
 }
 
+/** 消息时间：今天 HH:mm / 昨天 HH:mm / 更早 yyyy-MM-dd HH:mm（入参为毫秒时间戳） */
 function fmtTime(ts: number): string {
-  const d = new Date(ts)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return fmtHuman(ts)
 }
 
 interface ResolvedCard { kind: ApprovalCardKind; data: ParsedApprovalCard }
