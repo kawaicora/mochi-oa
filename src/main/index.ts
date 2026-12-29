@@ -19,7 +19,7 @@ import { readBranding, brandingIconPath } from './branding'
 import { getAutoLaunch, setAutoLaunch, launchedHidden } from './auto-launch'
 import { isElevated } from './elevate'
 import { logMainError, logRendererConsole, patchConsoleToFile } from './log-helper'
-import { checkUpdateJoin } from './check-update'
+import { checkUpdateJoin, checkUpdateSuccess } from './check-update'
 import { resolveStartupServer } from './server-probe'
 /**
  * Linux 沙箱兜底（必须在 app ready 之前、越早越好）。
@@ -371,6 +371,10 @@ app.whenReady().then(() => {
   })
   createWindow()
   initNotifManager(showMainWindow, getMainWindow)
+  // 启动时先比对上次安装回执，判定更新是否真正成功（成功清退避，失败记退避并清理标记）
+  checkUpdateSuccess().catch((err) => {
+    console.error("更新回执比对失败", err)
+  })
   // 启动时按配置注册全局快捷键（缺失则生成默认值落盘）
   hotkey.registerAll(loadHotkeyConfig(), dispatchHotkey)
 

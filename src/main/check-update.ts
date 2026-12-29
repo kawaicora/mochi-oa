@@ -1,7 +1,8 @@
 
-import { app, BrowserWindow, webContents } from "electron";
+import { app, webContents } from "electron";
 import { notify } from "./notif";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
     mkdir,
     open,
@@ -25,6 +26,8 @@ interface ServerConfig {
 interface UpdatePlatformEntry {
     downloadUrl: string
     version?: string
+    /** 安装包 sha512（base64），服务端未下发时客户端跳过哈希校验、仅做长度校验 */
+    sha512?: string
 }
 
 interface UpdateInfo {
@@ -37,6 +40,28 @@ interface UpdateInfo {
 
 const UPDATE_DIR = "mochi-update"
 const SUCCESS_FLAG = "update-success.flag"
+/** 安装回执：记录期望版本与启动时刻，下次启动比对版本是否真的更新成功。 */
+const RESULT_FILE = "update-result.json"
+/** 自动更新失败退避计数（持久化到 userData）。 */
+const RETRY_FILE = "update-retry.json"
+/** 自动更新连续失败达到该次数后进入冷却。 */
+const MAX_AUTO_FAILURES = 3
+/** 冷却时长：距离上次失败不足该时间，自动检查（启动/广播）不再重试；手动检查不受限。 */
+const RETRY_COOLDOWN_MS = 2 * 60 * 60 * 1000
+
+interface ResultPayload {
+    expectedVersion: string
+    startedAt: number
+    ok?: boolean
+    exitCode?: number | null
+    error?: string
+}
+
+interface RetryState {
+    failures: number
+    lastFailAt: number
+    lastVersion: string
+}
 
 /** 自身平台键：标准平台名 windows/linux/darwin（不再区分架构）。 */
 function ownPlatform(): string {
@@ -55,6 +80,63 @@ function resolveDownloadUrl(update: UpdateInfo): string | null {
     // 兼容老写法：没有平台条目时，仅 Windows 回退到根节点扁平 downloadUrl
     if (own === "windows" && update.downloadUrl) return update.downloadUrl
     return null
+}
+
+/** 取自身平台条目下发的 sha512（base64）；未下发返回空串。 */
+function resolveSha512(update: UpdateInfo): string {
+    const own = ownPlatform()
+    return update.platforms?.[own]?.sha512?.trim() ?? ""
+}
+
+/** userData 下的持久化文件路径。 */
+function userDataPath(name: string): string {
+    return join(app.getPath("userData"), name)
+}
+
+/** 读取自动更新退避计数；文件缺失/损坏时返回空状态。 */
+async function readRetryState(): Promise<RetryState> {
+    try {
+        const raw = await readFile(userDataPath(RETRY_FILE), "utf8")
+        const parsed = JSON.parse(raw) as Partial<RetryState>
+        return {
+            failures: Number(parsed.failures) || 0,
+            lastFailAt: Number(parsed.lastFailAt) || 0,
+            lastVersion: String(parsed.lastVersion ?? "")
+        }
+    } catch {
+        return { failures: 0, lastFailAt: 0, lastVersion: "" }
+    }
+}
+
+async function writeRetryState(state: RetryState): Promise<void> {
+    await writeFile(userDataPath(RETRY_FILE), JSON.stringify(state), "utf8")
+}
+
+/** 记录一次自动更新失败并累加计数。 */
+async function recordFailure(version: string): Promise<void> {
+    const prev = await readRetryState()
+    await writeRetryState({
+        failures: prev.failures + 1,
+        lastFailAt: Date.now(),
+        lastVersion: version
+    })
+}
+
+/** 安装成功后清空退避计数。 */
+async function clearRetryState(): Promise<void> {
+    await rm(userDataPath(RETRY_FILE), { force: true })
+}
+
+/** 是否处于自动更新冷却期（手动检查不受此限）。 */
+function inAutoCooldown(state: RetryState): boolean {
+    return state.failures >= MAX_AUTO_FAILURES &&
+        (Date.now() - state.lastFailAt) < RETRY_COOLDOWN_MS
+}
+
+/** 计算文件 sha512（base64），与服务端下发值比对。 */
+async function hashFileSha512(filePath: string): Promise<string> {
+    const buf = await readFile(filePath)
+    return createHash("sha512").update(buf).digest("base64")
 }
 
 /** 从下载地址取安装包扩展名，缺省 exe。 */
@@ -157,6 +239,21 @@ async function checkUpdate(source: "startup" | "broadcast" | "manual" = "startup
             return;
         }
 
+        // 自动更新在冷却期内跳过；手动检查不受退避限制。
+        if (source !== "manual") {
+            const retry = await readRetryState();
+            if (inAutoCooldown(retry)) {
+                console.log(
+                    `自动更新：连续失败 ${retry.failures} 次，处于冷却期，本次跳过（来源：${source}）`
+                );
+                broadcastUpdate(UPDATE_STATE_EVENT, {
+                    state: "latest",
+                    message: "近期更新未成功，稍后将自动重试"
+                });
+                return;
+            }
+        }
+
         const currentVersion = app.getVersion();
 
         const latestVersion = semver.valid(update.version);
@@ -196,10 +293,11 @@ async function checkUpdate(source: "startup" | "broadcast" | "manual" = "startup
             message: `发现新版本 ${latestVersion}，开始下载更新包…`
         });
 
-        // 下载更新包
+        // 下载更新包（携带服务端下发的 sha512，用于完整性校验）
         const installerPath = await downloadInstaller(
             downloadUrl,
-            headers
+            headers,
+            resolveSha512(update)
         );
 
         // 通知渲染层：下载完成，准备安装
@@ -210,10 +308,13 @@ async function checkUpdate(source: "startup" | "broadcast" | "manual" = "startup
         });
 
         // 启动安装
-        await installUpdate(installerPath);
+        await installUpdate(installerPath, latestVersion);
 
     } catch (err) {
         console.error("自动更新失败", err);
+
+        // 下载/安装准备阶段失败：记录一次退避（安装阶段失败由启动回执比对兜底）。
+        await recordFailure("").catch(() => {});
 
         broadcastUpdate(UPDATE_STATE_EVENT, {
             state: "error",
@@ -235,7 +336,8 @@ async function checkUpdate(source: "startup" | "broadcast" | "manual" = "startup
  */
 async function downloadInstaller(
     url: string,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    expectedSha512 = ""
 ): Promise<string> {
 
     const dir = join(
@@ -330,8 +432,28 @@ async function downloadInstaller(
     await rename(tempPath, installerPath);
 
     console.log(
-        `自动更新：下载完成，大小 ${fileStat.size} 字节`
+        `自动更新：下载完成，大小 ${fileStat.size} 字节，路径 ${installerPath}`
     );
+
+    // 完整性校验：服务端下发了 sha512 则必须比对；未下发时降级为仅长度校验并告警。
+    if (expectedSha512) {
+        let actualSha512: string;
+        try {
+            actualSha512 = await hashFileSha512(installerPath);
+        } catch (err) {
+            await rm(installerPath, { force: true });
+            throw new Error(`计算更新包哈希失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (actualSha512 !== expectedSha512.trim()) {
+            await rm(installerPath, { force: true });
+            throw new Error(
+                "更新包完整性校验失败（sha512 不匹配），已丢弃该安装包"
+            );
+        }
+        console.log("自动更新：sha512 校验通过");
+    } else {
+        console.warn("自动更新：服务端未下发 sha512，仅按文件长度校验，建议升级服务端");
+    }
 
     return installerPath;
 }
@@ -377,19 +499,20 @@ function classifyDownloadError(
 }
 
 /**
- * 启动静默安装。
+ * 启动安装。
  *
- * NSIS 静默参数：/S
- *
- * 安装器需要在当前程序退出后安装。
+ * Windows 下使用 NSIS 安装器：放开 /S 静默，由安装器自身展示进度向导（固定用户级安装），
+ * 安装器在当前程序退出后覆盖安装目录。安装结果不在这里等待退出，而是写入回执文件，
+ * 下次启动由 checkUpdateSuccess() 比对版本判定成功/失败。
  */
 async function installUpdate(
-    installerPath: string
+    installerPath: string,
+    expectedVersion: string
 ): Promise<void> {
 
-    // 非 Windows：AppImage / dmg 无统一静默安装链路，保留安装包并提示手动安装，不退出应用。
+    // 非 Windows：AppImage / dmg 无统一安装链路，保留安装包并提示手动安装，不退出应用。
     if (process.platform !== "win32") {
-        console.warn("自动更新：当前平台无静默安装链路，安装包已下载，需手动安装", installerPath);
+        console.warn("自动更新：当前平台无自动安装链路，安装包已下载，需手动安装", installerPath);
         broadcastUpdate(UPDATE_STATE_EVENT, {
             state: "done",
             version: app.getVersion(),
@@ -403,23 +526,37 @@ async function installUpdate(
         return;
     }
 
-    const flagPath = join(
-        app.getPath("userData"),
-        SUCCESS_FLAG
+    const flagPath = userDataPath(SUCCESS_FLAG);
+    const resultPath = userDataPath(RESULT_FILE);
+
+    // 记录安装包大小到日志（路径 / 版本 / 大小）。
+    let installerSize = 0;
+    try {
+        const st = await stat(installerPath);
+        installerSize = st.size;
+    } catch {
+        /* 取不到大小不阻断安装 */
+    }
+
+    console.log(
+        `自动更新：准备安装 期望版本=${expectedVersion} 安装包=${installerPath} 大小=${installerSize} 字节`
     );
 
-    // 标记下一次启动时提示更新完成
-    await writeFile(
-        flagPath,
-        app.getVersion(),
-        "utf8"
-    );
+    // 写入回执：下次启动比对本地版本是否等于期望版本，判定安装是否真正成功。
+    const resultPayload: ResultPayload = {
+        expectedVersion,
+        startedAt: Date.now()
+    };
+    await writeFile(resultPath, JSON.stringify(resultPayload), "utf8");
 
-    console.log("自动更新：启动静默安装");
+    // 兼容旧提示标记（内容为期望版本），checkUpdateSuccess 优先读回执文件。
+    await writeFile(flagPath, expectedVersion, "utf8");
+
+    console.log("自动更新：启动安装向导（可见进度）");
 
     const child = spawn(
         installerPath,
-        ["/S"],
+        ["/currentuser"],
         {
             detached: true,
             stdio: "ignore",
@@ -427,11 +564,19 @@ async function installUpdate(
         }
     );
 
+    const markInstallFailed = async (reason: string, exitCode: number | null = null) => {
+        await rm(flagPath, { force: true }).catch(() => {});
+        await writeFile(
+            resultPath,
+            JSON.stringify({ ...resultPayload, ok: false, exitCode, error: reason } as ResultPayload),
+            "utf8"
+        ).catch(() => {});
+        await recordFailure(expectedVersion).catch(() => {});
+    };
+
     child.once("error", async (err) => {
         console.error("自动更新：安装器启动失败", err);
-
-        await rm(flagPath, { force: true });
-
+        await markInstallFailed(err.message);
         notify({
             kind: "system",
             title: "更新失败",
@@ -439,35 +584,86 @@ async function installUpdate(
         });
     });
 
+    child.once("exit", async (code, signal) => {
+        if (code === 0) {
+            console.log("自动更新：安装器正常退出（退出码 0）");
+        } else {
+            console.error(`自动更新：安装器退出 code=${code} signal=${String(signal)}`);
+            await markInstallFailed(`安装器退出码 ${code}`, code);
+        }
+    });
+
     child.unref();
 
-    // 退出当前 Electron 程序，释放安装目录中的文件
+    // 退出当前 Electron 程序，释放安装目录中的文件。
     app.quit();
 }
 
 /**
  * 检查上次更新是否成功。
  *
- * 在 app.whenReady() 中调用。
+ * 在 app.whenReady() 中调用。读取安装回执（优先）与兼容 flag，比对本地版本是否等于
+ * 期望版本：一致判成功并清退避；不一致判失败，清理标记并记一次退避，避免下次启动又被判可更新。
  */
 export async function checkUpdateSuccess(): Promise<void> {
-    const flagPath = join(
-        app.getPath("userData"),
-        SUCCESS_FLAG
-    );
+    const flagPath = userDataPath(SUCCESS_FLAG);
+    const resultPath = userDataPath(RESULT_FILE);
+
+    let expectedVersion = "";
+    let result: Partial<ResultPayload> = {};
 
     try {
-        await readFile(flagPath, "utf8");
+        const raw = await readFile(resultPath, "utf8");
+        result = JSON.parse(raw) as Partial<ResultPayload>;
+        expectedVersion = result.expectedVersion ?? "";
+    } catch {
+        result = {};
+    }
 
-        await rm(flagPath, { force: true });
+    if (!expectedVersion) {
+        try {
+            expectedVersion = (await readFile(flagPath, "utf8")).trim();
+        } catch {
+            expectedVersion = "";
+        }
+    }
 
+    // 没有任何更新标记，属于正常首次启动，不提示。
+    if (!expectedVersion) {
+        return;
+    }
+
+    const localVersion = app.getVersion();
+    const cleaned = async () => {
+        await rm(flagPath, { force: true }).catch(() => {});
+        await rm(resultPath, { force: true }).catch(() => {});
+    };
+
+    const localSem = semver.valid(localVersion);
+    const expectedSem = semver.valid(expectedVersion);
+    const succeeded = localSem && expectedSem && semver.gte(localSem, expectedSem);
+
+    if (succeeded) {
+        await cleaned();
+        await clearRetryState().catch(() => {});
+        console.log(`自动更新：安装成功，当前版本 ${localVersion}`);
         notify({
             kind: "system",
             title: "更新完成",
-            body: `程序已成功更新，当前版本：${app.getVersion()}`
+            body: `程序已成功更新，当前版本：${localVersion}`
         });
-
-    } catch {
-        // 没有更新标记，不需要提示
+        return;
     }
+
+    // 安装后版本仍是旧版本：判定安装失败。
+    await cleaned();
+    await recordFailure(expectedVersion).catch(() => {});
+    console.error(
+        `自动更新：安装未成功，期望 ${expectedVersion}，当前仍为 ${localVersion}`
+    );
+    notify({
+        kind: "system",
+        title: "更新未完成",
+        body: `更新未能完成，当前仍为版本 ${localVersion}。可在设置中手动检查更新重试。`
+    });
 }
