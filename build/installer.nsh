@@ -1,17 +1,32 @@
-; 自定义 NSIS 安装脚本（electron-builder 自动 include 或由 nsis.include 指定）
+; 自定义 NSIS 安装脚本（electron-builder include 钩子）
 ;
 ; 形态：一键安装器（oneClick:true，横幅 UI 自动走完，无需点击）。
 ; 装完是否自动启动由模板 doStartApp + runAfterFinish 负责，本脚本不重复拉起应用。
+;
+; 步骤日志：在模板钩子点即时落盘到 %TEMP%\mochi-update\install.log（与客户端临时下载包同目录）。
+; 每条记录 打开→写入→关闭，不缓冲；进程被强杀时已落盘的步骤保留，日志停在哪步即反推走到哪步。
 
-; 安装前杀死正在运行的旧进程（主进程退出有概率残留 GPU/辅助进程）
-!macro customInit
-  ; 杀死所有正在运行的应用进程（包括 GPU/辅助进程）
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
-  Pop $0
-  ; 等待进程退出
-  Sleep 1000
+; 写一行安装日志（追加）。$9 为临时寄存器。
+!macro WriteInstallLine LINE
+  ClearErrors
+  FileOpen $9 "$TEMP\mochi-update\install.log" a
+  IfErrors +3 0
+  FileWrite $9 "$LINE$\r\n"
+  FileClose $9
 !macroend
 
-; 装完启动交给模板一键流程（doStartApp）；此处不再 ExecShell，避免与模板重复双开。
+; 安装前：建日志目录、记录启动信息、清理正在运行的旧进程（含 GPU/辅助进程）。
+!macro customInit
+  CreateDirectory "$TEMP\mochi-update"
+  !insertmacro WriteInstallLine "=== 安装器启动 可执行文件=${APP_EXECUTABLE_FILENAME} 安装目录=$INSTDIR ==="
+  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
+  Pop $0
+  !insertmacro WriteInstallLine "旧进程清理返回码=$0"
+  Sleep 1000
+  !insertmacro WriteInstallLine "等待旧进程退出完成，开始安装"
+!macroend
+
+; 文件复制完成后（模板 installApplicationFiles 之后）：记录即将启动应用。
 !macro customInstall
+  !insertmacro WriteInstallLine "应用文件复制完成，模板即将启动应用"
 !macroend
