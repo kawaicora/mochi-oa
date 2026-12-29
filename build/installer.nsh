@@ -11,7 +11,7 @@
   ClearErrors
   FileOpen $9 "$TEMP\mochi-update\install.log" a
   IfErrors +3 0
-  FileWrite $9 "$LINE$\r\n"
+  FileWrite $9 "${LINE}$\r$\n"
   FileClose $9
 !macroend
 
