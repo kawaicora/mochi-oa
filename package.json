@@ -1,6 +1,6 @@
 {
   "name": "mochi-oa",
-  "version": "16.4.0",
+  "version": "16.4.1",
   "description": "麻薯-好用简洁的办公软件",
   "main": "./out/main/index.js",
   "author": "零食大礼包",
@@ -60,8 +60,9 @@
       ]
     },
     "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "oneClick": true,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
       "runAfterFinish": true,
       "include": "build/installer.nsh"
     },
