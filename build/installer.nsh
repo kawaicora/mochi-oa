@@ -19,7 +19,9 @@
 !macro customInit
   CreateDirectory "$TEMP\mochi-update"
   !insertmacro WriteInstallLine "=== 安装器启动 可执行文件=${APP_EXECUTABLE_FILENAME} 安装目录=$INSTDIR ==="
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
+  ; 按映像名清理旧实例；不带 /T 递归子树（避免连带作为旧进程子进程的安装器）。
+  ; 安装器临时映像名与主程序不同，/IM 本就不会匹配到安装器自身。
+  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}"'
   Pop $0
   !insertmacro WriteInstallLine "旧进程清理返回码=$0"
   Sleep 1000
