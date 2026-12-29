@@ -2,6 +2,7 @@
 import { app, webContents } from "electron";
 import { notify } from "./notif";
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
     chmod,
@@ -599,8 +600,9 @@ async function markInstallFailed(
 
 /**
  * Windows：一键横幅 NSIS 安装器。
- * 用 cmd start 脱离 Electron 进程树拉起（避免主进程退出时安装器被连带终止）；
- * 非静默（横幅自动走完、装完模板 doStartApp 自启），不传 /S、不传 /currentuser。
+ * Node 直 spawn 安装器本体（继承主进程令牌、同权限），detached 新建进程组、不继承
+ * 控制台，unref 断开引用；拉起后旧实例退出，由安装器独立完成安装。
+ * 不走 CMD/命令行。非静默（横幅自动走完，装完模板 doStartApp 自启），不传 /S、不传 /currentuser。
  */
 async function launchWindowsInstaller(
     installerPath: string,
@@ -608,18 +610,32 @@ async function launchWindowsInstaller(
     resultPath: string,
     resultPayload: ResultPayload
 ): Promise<void> {
-    console.log("自动更新：拉起一键安装器（横幅自动安装，无需操作）");
-    appendInstallLog("拉起一键安装器（cmd start，脱离进程树，非静默）");
+    console.log("自动更新：拉起一键安装器（独立进程，横幅自动安装，无需操作）");
+    appendInstallLog("拉起一键安装器（Node 直 spawn 本体，detached 独立进程，非 CMD）");
 
-    const child = spawn(
-        "cmd.exe",
-        ["/c", "start", '""', `"${installerPath}"`],
-        {
+    let child: ChildProcess;
+    try {
+        child = spawn(installerPath, [], {
             detached: true,
             stdio: "ignore",
             windowsHide: true
-        }
-    );
+        });
+    } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        console.error("自动更新：安装器启动失败", err);
+        await markInstallFailed(flagPath, resultPath, resultPayload, reason);
+        notify({
+            kind: "system",
+            title: "更新失败",
+            body: "无法启动安装程序：" + reason
+        });
+        return;
+    }
+
+    const installerPid = child.pid;
+    if (installerPid !== undefined) {
+        appendInstallLog(`安装器 PID=${installerPid} 路径=${installerPath}`);
+    }
 
     child.once("error", async (err) => {
         console.error("自动更新：安装器启动失败", err);
@@ -631,23 +647,18 @@ async function launchWindowsInstaller(
         });
     });
 
-    // 注：cmd start 启动后 cmd 即退出，此处 exit 码反映的是 cmd 拉起结果；安装器真实成败
-    // 仍以下次启动 checkUpdateSuccess() 的版本比对为准。
     child.once("exit", async (code, signal) => {
-        if (code === 0) {
-            console.log("自动更新：安装器进程已由 cmd start 拉起");
-            appendInstallLog(`cmd start 退出码 0（安装器已独立拉起）`);
-        } else {
-            console.error(`自动更新：cmd start 退出 code=${code} signal=${String(signal)}`);
-            await markInstallFailed(flagPath, resultPath, resultPayload, `拉起安装器退出码 ${code}`, code);
+        appendInstallLog(`安装器进程退出 code=${code} signal=${String(signal)}`);
+        if (code !== 0) {
+            await markInstallFailed(flagPath, resultPath, resultPayload, `安装器退出码 ${code}`, code);
         }
     });
 
     child.unref();
 
-    // 留出启动时间让安装器完成初始化、脱离父进程，再退出主程序释放安装目录文件。
+    // 留出安装器初始化时间，再退出主程序释放安装目录文件。
     await new Promise((r) => setTimeout(r, 1000));
-    appendInstallLog("主进程准备退出，交由安装器完成安装");
+    appendInstallLog("主进程退出，交由安装器完成安装");
     app.quit();
 }
 
