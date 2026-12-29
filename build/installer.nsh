@@ -1,9 +1,9 @@
 ; 自定义 NSIS 安装脚本（electron-builder 自动 include 或由 nsis.include 指定）
 ;
-; 用途：自动更新走 /S 静默安装，静默安装完成后自动启动应用。
-; 手动界面安装（非静默）不自动启动。
+; 形态：一键安装器（oneClick:true，横幅 UI 自动走完，无需点击）。
+; 装完是否自动启动由模板 doStartApp + runAfterFinish 负责，本脚本不重复拉起应用。
 
-; 安装前杀死正在运行的旧进程（自动更新时 app.quit 有概率残留进程）
+; 安装前杀死正在运行的旧进程（主进程退出有概率残留 GPU/辅助进程）
 !macro customInit
   ; 杀死所有正在运行的应用进程（包括 GPU/辅助进程）
   nsExec::ExecToLog 'taskkill /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
@@ -12,7 +12,6 @@
   Sleep 1000
 !macroend
 
+; 装完启动交给模板一键流程（doStartApp）；此处不再 ExecShell，避免与模板重复双开。
 !macro customInstall
-  IfSilent 0 +2
-  ExecShell "" "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
 !macroend

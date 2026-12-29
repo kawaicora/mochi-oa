@@ -4,6 +4,7 @@ import { notify } from "./notif";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+    chmod,
     mkdir,
     open,
     readFile,
@@ -12,6 +13,7 @@ import {
     stat,
     writeFile
 } from "node:fs/promises";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import semver from "semver";
 
@@ -137,6 +139,21 @@ function inAutoCooldown(state: RetryState): boolean {
 async function hashFileSha512(filePath: string): Promise<string> {
     const buf = await readFile(filePath)
     return createHash("sha512").update(buf).digest("base64")
+}
+
+/** 追加一行独立安装日志到 userData/logs/update-install.log（失败静默，不阻断安装）。 */
+function appendInstallLog(line: string): void {
+    try {
+        const dir = join(app.getPath("userData"), "logs")
+        mkdirSync(dir, { recursive: true })
+        appendFileSync(
+            join(dir, "update-install.log"),
+            `[${new Date().toISOString()}] ${line}\n`,
+            "utf8"
+        )
+    } catch {
+        /* 日志写入失败不阻断更新 */
+    }
 }
 
 /** 从下载地址取安装包扩展名，缺省 exe。 */
@@ -501,31 +518,16 @@ function classifyDownloadError(
 /**
  * 启动安装。
  *
- * Windows 下使用 NSIS 安装器：放开 /S 静默，由安装器自身展示进度向导（固定用户级安装），
- * 安装器在当前程序退出后覆盖安装目录。安装结果不在这里等待退出，而是写入回执文件，
- * 下次启动由 checkUpdateSuccess() 比对版本判定成功/失败。
+ * Windows：一键 NSIS 横幅安装器，cmd start 脱离 Electron 进程树拉起，装完模板自启。
+ * Linux：下载的是 AppImage，chmod +x 后 detached 启动新实例，旧实例退出；单文件免安装覆盖。
+ * macOS（dmg）及其它：无统一自动链路，保留安装包并提示手动安装，不退出应用。
+ *
+ * 安装结果不在此等待退出，而是写入回执文件，下次启动由 checkUpdateSuccess() 比对版本判定。
  */
 async function installUpdate(
     installerPath: string,
     expectedVersion: string
 ): Promise<void> {
-
-    // 非 Windows：AppImage / dmg 无统一安装链路，保留安装包并提示手动安装，不退出应用。
-    if (process.platform !== "win32") {
-        console.warn("自动更新：当前平台无自动安装链路，安装包已下载，需手动安装", installerPath);
-        broadcastUpdate(UPDATE_STATE_EVENT, {
-            state: "done",
-            version: app.getVersion(),
-            message: "当前平台安装包需手动安装"
-        });
-        notify({
-            kind: "system",
-            title: "更新包已下载",
-            body: `安装包已保存：${installerPath}，请手动完成安装`
-        });
-        return;
-    }
-
     const flagPath = userDataPath(SUCCESS_FLAG);
     const resultPath = userDataPath(RESULT_FILE);
 
@@ -541,6 +543,7 @@ async function installUpdate(
     console.log(
         `自动更新：准备安装 期望版本=${expectedVersion} 安装包=${installerPath} 大小=${installerSize} 字节`
     );
+    appendInstallLog(`开始安装 期望版本=${expectedVersion} 大小=${installerSize} 字节 路径=${installerPath}`);
 
     // 写入回执：下次启动比对本地版本是否等于期望版本，判定安装是否真正成功。
     const resultPayload: ResultPayload = {
@@ -552,11 +555,65 @@ async function installUpdate(
     // 兼容旧提示标记（内容为期望版本），checkUpdateSuccess 优先读回执文件。
     await writeFile(flagPath, expectedVersion, "utf8");
 
-    console.log("自动更新：启动安装向导（可见进度）");
+    if (process.platform === "win32") {
+        await launchWindowsInstaller(installerPath, flagPath, resultPath, resultPayload);
+        return;
+    }
+
+    if (process.platform === "linux") {
+        await launchLinuxAppImage(installerPath, flagPath, resultPath, resultPayload);
+        return;
+    }
+
+    // 其它平台：无统一自动安装链路，保留安装包并提示手动安装，不退出应用。
+    console.warn("自动更新：当前平台无自动安装链路，安装包已下载，需手动安装", installerPath);
+    broadcastUpdate(UPDATE_STATE_EVENT, {
+        state: "done",
+        version: app.getVersion(),
+        message: "当前平台安装包需手动安装"
+    });
+    notify({
+        kind: "system",
+        title: "更新包已下载",
+        body: `安装包已保存：${installerPath}，请手动完成安装`
+    });
+}
+
+/** 回执 / 退避：标记本次安装失败（清标记、写失败回执、记一次退避、落日志）。 */
+async function markInstallFailed(
+    flagPath: string,
+    resultPath: string,
+    resultPayload: ResultPayload,
+    reason: string,
+    exitCode: number | null = null
+): Promise<void> {
+    await rm(flagPath, { force: true }).catch(() => {});
+    await writeFile(
+        resultPath,
+        JSON.stringify({ ...resultPayload, ok: false, exitCode, error: reason } as ResultPayload),
+        "utf8"
+    ).catch(() => {});
+    await recordFailure(resultPayload.expectedVersion).catch(() => {});
+    appendInstallLog(`安装失败：${reason} exitCode=${exitCode ?? "-"}`);
+}
+
+/**
+ * Windows：一键横幅 NSIS 安装器。
+ * 用 cmd start 脱离 Electron 进程树拉起（避免主进程退出时安装器被连带终止）；
+ * 非静默（横幅自动走完、装完模板 doStartApp 自启），不传 /S、不传 /currentuser。
+ */
+async function launchWindowsInstaller(
+    installerPath: string,
+    flagPath: string,
+    resultPath: string,
+    resultPayload: ResultPayload
+): Promise<void> {
+    console.log("自动更新：拉起一键安装器（横幅自动安装，无需操作）");
+    appendInstallLog("拉起一键安装器（cmd start，脱离进程树，非静默）");
 
     const child = spawn(
-        installerPath,
-        ["/currentuser"],
+        "cmd.exe",
+        ["/c", "start", '""', `"${installerPath}"`],
         {
             detached: true,
             stdio: "ignore",
@@ -564,19 +621,9 @@ async function installUpdate(
         }
     );
 
-    const markInstallFailed = async (reason: string, exitCode: number | null = null) => {
-        await rm(flagPath, { force: true }).catch(() => {});
-        await writeFile(
-            resultPath,
-            JSON.stringify({ ...resultPayload, ok: false, exitCode, error: reason } as ResultPayload),
-            "utf8"
-        ).catch(() => {});
-        await recordFailure(expectedVersion).catch(() => {});
-    };
-
     child.once("error", async (err) => {
         console.error("自动更新：安装器启动失败", err);
-        await markInstallFailed(err.message);
+        await markInstallFailed(flagPath, resultPath, resultPayload, err.message);
         notify({
             kind: "system",
             title: "更新失败",
@@ -584,18 +631,73 @@ async function installUpdate(
         });
     });
 
+    // 注：cmd start 启动后 cmd 即退出，此处 exit 码反映的是 cmd 拉起结果；安装器真实成败
+    // 仍以下次启动 checkUpdateSuccess() 的版本比对为准。
     child.once("exit", async (code, signal) => {
         if (code === 0) {
-            console.log("自动更新：安装器正常退出（退出码 0）");
+            console.log("自动更新：安装器进程已由 cmd start 拉起");
+            appendInstallLog(`cmd start 退出码 0（安装器已独立拉起）`);
         } else {
-            console.error(`自动更新：安装器退出 code=${code} signal=${String(signal)}`);
-            await markInstallFailed(`安装器退出码 ${code}`, code);
+            console.error(`自动更新：cmd start 退出 code=${code} signal=${String(signal)}`);
+            await markInstallFailed(flagPath, resultPath, resultPayload, `拉起安装器退出码 ${code}`, code);
         }
     });
 
     child.unref();
 
-    // 退出当前 Electron 程序，释放安装目录中的文件。
+    // 留出启动时间让安装器完成初始化、脱离父进程，再退出主程序释放安装目录文件。
+    await new Promise((r) => setTimeout(r, 1000));
+    appendInstallLog("主进程准备退出，交由安装器完成安装");
+    app.quit();
+}
+
+/**
+ * Linux：AppImage 单文件更新。
+ * 赋予可执行权限后 detached 启动新实例并脱离当前进程树，旧实例随即退出；
+ * 新实例独立运行，安装成败下次启动按版本比对兜底。
+ */
+async function launchLinuxAppImage(
+    installerPath: string,
+    flagPath: string,
+    resultPath: string,
+    resultPayload: ResultPayload
+): Promise<void> {
+    console.log("自动更新：准备启动新 AppImage 实例");
+    appendInstallLog(`Linux：赋予可执行权限并拉起新 AppImage：${installerPath}`);
+
+    try {
+        await chmod(installerPath, 0o755);
+    } catch (err) {
+        await markInstallFailed(flagPath, resultPath, resultPayload,
+            `设置可执行权限失败：${err instanceof Error ? err.message : String(err)}`);
+        notify({
+            kind: "system",
+            title: "更新失败",
+            body: "无法为更新包赋予可执行权限"
+        });
+        return;
+    }
+
+    const child = spawn(installerPath, [], {
+        detached: true,
+        stdio: "ignore"
+    });
+
+    child.once("error", async (err) => {
+        console.error("自动更新：AppImage 启动失败", err);
+        await markInstallFailed(flagPath, resultPath, resultPayload, err.message);
+        notify({
+            kind: "system",
+            title: "更新失败",
+            body: "无法启动更新后的程序：" + err.message
+        });
+    });
+
+    // 不监听 exit：AppImage 拉起后由新实例独立运行；成败下次启动版本比对兜底。
+    child.unref();
+
+    await new Promise((r) => setTimeout(r, 1000));
+    appendInstallLog("旧实例准备退出，交由新 AppImage 实例运行");
     app.quit();
 }
 
