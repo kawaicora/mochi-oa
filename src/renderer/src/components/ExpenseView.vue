@@ -310,10 +310,10 @@ onMounted(async () => {
 
     <!-- 顶部：申请 | 历史记录 | 收到审批 | 收到抄送 -->
     <div class="ev-tabs">
-      <button :class="{ on: topTab === 'apply' }" @click="topTab = 'apply'">申请</button>
-      <button :class="{ on: topTab === 'history' }" @click="topTab = 'history'">历史记录</button>
-      <button :class="{ on: topTab === 'received' }" @click="topTab = 'received'; loadReceived()">收到审批</button>
-      <button :class="{ on: topTab === 'cc' }" @click="topTab = 'cc'; loadCc()">收到抄送</button>
+      <button :class="{ on: topTab === 'apply' }" @click="topTab = 'apply'">我的审批</button>
+      <button :class="{ on: topTab === 'history' }" @click="topTab = 'history'">审批历史</button>
+      <button :class="{ on: topTab === 'received' }" @click="topTab = 'received'; loadReceived()">待审批</button>
+      <button :class="{ on: topTab === 'cc' }" @click="topTab = 'cc'; loadCc()">抄送</button>
     </div>
 
     <!-- 申请表单 -->
