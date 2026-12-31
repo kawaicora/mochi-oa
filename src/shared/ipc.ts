@@ -244,6 +244,8 @@ export const IpcChannels = {
   serverProxyNotifyStop: 'server:proxy:notify:stop',
   // 代理服务器列表（服务端 proxy:server:list；目前仅返回服务端自身代理一项）
   serverProxyServerList: 'server:proxy:server:list',
+  serverProxyCc: 'server:proxy:cc',
+  serverProxyCcView: 'server:proxy:cc:view',
   // 考勤：收到审批/收到抄送
   serverAttendanceReceived: 'server:attendance:received',
   serverAttendanceCc: 'server:attendance:cc',

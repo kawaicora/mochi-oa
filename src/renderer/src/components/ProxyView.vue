@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useAppStore } from '../stores/app'
 import { useServerStore } from '../stores/server'
 import CompanyContactPicker from './CompanyContactPicker.vue'
@@ -45,6 +45,9 @@ interface ProxyReq {
   expiresAt?: string
   nick?: string
   username?: string
+  ccIds?: number[]
+  ccViewedIds?: number[]
+  viewed?: boolean
   account?: { host: string; port: number; username: string; password?: string | null; type?: 'http' | 'socks5'; httpPort?: number; socks5Port?: number; dnsPrimary?: string; dnsSecondary?: string; dnsSecure?: boolean; dnsSecureAddr?: string } | null
   notifyStopped?: boolean // 服务端：该条循环提醒已被停止（审批处理自动停止或用户主动停止）
 }
@@ -61,16 +64,53 @@ const myNick = computed(() => app.members.find((m) => m.userId === meId.value)?.
 const reason = ref('')
 const durationDays = ref(7)
 const approverIds = ref<number[]>([])
+const ccIds = ref<number[]>([])
 // 公司审批人名单（审批人候选白名单；owner/admin/serverAdmin 豁免）
 const approverList = ref<number[]>([])
 const approverOpen = ref(false)
+const ccOpen = ref(false)
 const card = ref(false) // 以消息发送
 const err = ref('')
 const okMsg = ref('')
 
-// 列表
+// 列表：四标签口径——我的审批（自己发起·进行中）/ 审批历史（自己·已终态）/ 待审批（别人提交·待处理）/ 抄送（收到抄送）
 const list = ref<ProxyReq[]>([])
-const myTab = ref<'mine' | 'todo'>('mine')
+const ccUnviewed = ref<ProxyReq[]>([])
+const ccViewed = ref<ProxyReq[]>([])
+const myTab = ref<'mine' | 'history' | 'todo' | 'cc'>('mine')
+// 待审批（别人的）可见性：公司管理员 / 服务器管理员 / 公司审批人名单成员
+const canSeeTodo = computed(() => app.isAdmin || meIsServerAdmin.value || approverList.value.includes(meId.value))
+const PENDING_STATUS = ['pending', 'renew_pending']
+const TERMINAL_STATUS = ['approved', 'rejected']
+const mineList = computed(() => list.value.filter((r) => r.userId === meId.value && PENDING_STATUS.includes(r.status)))
+const historyList = computed(() => list.value.filter((r) => r.userId === meId.value && TERMINAL_STATUS.includes(r.status)))
+const todoList = computed(() => list.value.filter((r) => r.userId !== meId.value && r.status === 'pending'))
+const shownList = computed(() => {
+  if (myTab.value === 'todo') return todoList.value
+  if (myTab.value === 'history') return historyList.value
+  if (myTab.value === 'cc') return [...ccUnviewed.value, ...ccViewed.value]
+  return mineList.value
+})
+async function loadCc(): Promise<void> {
+  if (!companyId.value) return
+  try {
+    const ack = await window.pantry.serverProxyCc({ companyId: companyId.value })
+    if (!ack.ok) { console.error('[上网申请] 抄送加载失败', ack.error); return }
+    const d = (ack.data as { unviewed?: ProxyReq[]; viewed?: ProxyReq[] }) ?? {}
+    ccUnviewed.value = d.unviewed ?? []
+    ccViewed.value = d.viewed ?? []
+  } catch (e) { console.error('[上网申请] 抄送加载异常', e) }
+}
+// 点开抄送：未查看 → 标记已读并刷新分组
+async function openCc(r: ProxyReq): Promise<void> {
+  selected.value = r
+  if (!r.viewed) {
+    try {
+      await window.pantry.serverProxyCcView({ companyId: companyId.value, requestId: r.id })
+      await loadCc()
+    } catch (e) { console.error('[上网申请] 抄送标记查看失败', e) }
+  }
+}
 // 需求 7.2：待审批项不再在行内直接渲染通过/拒绝；点卡片打开详情弹窗，弹窗内按 canAct 显示审批信息与按钮。
 const selected = ref<ProxyReq | null>(null)
 // 审批操作可见性（纯逻辑见 utils/approval）：pending 且（管理员 或 我是单人审批人 approverId）
@@ -86,6 +126,15 @@ async function prefetchApprovers(): Promise<void> {
     const ids = (ack.data as { userIds?: number[] })?.userIds
     if (ack.ok && Array.isArray(ids)) approverList.value = ids
   } catch (e) { console.error('[上网申请] 读取审批人名单失败', e) }
+}
+// 发起审批时默认带出公司默认抄送人（仅当用户尚未选择抄送时预填；可替换/清空，非强制）
+async function prefetchDefaultCc(): Promise<void> {
+  if (ccIds.value.length || !companyId.value) return
+  try {
+    const ack = await window.pantry.serverApprovalSettingsGet(companyId.value)
+    const ids = (ack.data as { userIds?: number[] })?.userIds
+    if (ack.ok && Array.isArray(ids) && ids.length && !ccIds.value.length) ccIds.value = ids
+  } catch (e) { console.error('[上网申请] 读取默认抄送失败', e) }
 }
 const proxyOn = ref(!!localStorage.getItem('mochi:proxyActive'))
 const proxyMode = ref<'proxy' | 'tun'>('proxy') // 1 纯代理 / 2 TUN(sing-box)
@@ -134,6 +183,7 @@ async function submit(): Promise<void> {
       reason: reason.value.trim(),
       durationDays: Number(durationDays.value) || 7,
       approverIds: approverIds.value,
+      ccIds: ccIds.value,
       sendCard: card.value
     }))
     if (!ack.ok) { err.value = ack.error || '申请失败'; return }
@@ -148,7 +198,9 @@ async function submit(): Promise<void> {
         } catch (e) { console.error('[上网] 申请卡片发送失败', e) }
       }
     }
-    reason.value = ''; approverIds.value = []; card.value = false
+    reason.value = ''; approverIds.value = []; ccIds.value = []; card.value = false
+    // 提交成功后重新带出默认抄送，供下一次发起
+    void prefetchDefaultCc()
     await load()
   } catch (e) { console.error('[代理] 提交异常', e); err.value = '提交异常' }
 }
@@ -232,7 +284,9 @@ onMounted(async () => {
     needsRelay.value = (n.data as { needsRelay?: boolean } | undefined)?.needsRelay !== false
   } catch { needsRelay.value = true }
   await load()
+  await loadCc()
   void prefetchApprovers()
+  void prefetchDefaultCc()
   // 自动创建本地中间商并接入已开通账号（账号密码不在界面展示）
   await app.ensureAutoProxy()
   proxyOn.value = !!localStorage.getItem('mochi:proxyActive')
@@ -242,12 +296,20 @@ onMounted(async () => {
     const saved = localStorage.getItem('mochi:proxyActive')
     if (saved && (JSON.parse(saved) as { mode?: string }).mode === 'tun') proxyMode.value = 'tun'
   } catch { /* ignore */ }
-  // 深链：若来自消息卡片，切到对应 tab 并高亮
+  // 深链：若来自消息卡片，按条目归属切到对应标签并高亮
   if (proxyDeepLinkId.value) {
     const id = proxyDeepLinkId.value
     clearProxyDeepLink()
-    myTab.value = 'mine'
-    await load()
+    await Promise.all([load(), loadCc()])
+    const hit = list.value.find((r) => r.id === id)
+    if (hit) {
+      if (hit.userId !== meId.value) myTab.value = 'todo'
+      else if (TERMINAL_STATUS.includes(hit.status)) myTab.value = 'history'
+      else myTab.value = 'mine'
+    } else if ([...ccUnviewed.value, ...ccViewed.value].some((r) => r.id === id)) {
+      myTab.value = 'cc'
+    }
+    await nextTick()
     const el = document.querySelector(`[data-req-id="${id}"]`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
@@ -261,8 +323,10 @@ onUnmounted(() => {
 <template>
   <div class="pv">
     <div class="pv-tabs">
-      <button :class="{ on: myTab === 'mine' }" @click="myTab = 'mine'; load()">我的申请</button>
-      <button v-if="app.isAdmin" :class="{ on: myTab === 'todo' }" @click="myTab = 'todo'; load()">待审批</button>
+      <button :class="{ on: myTab === 'mine' }" @click="myTab = 'mine'">我的审批</button>
+      <button :class="{ on: myTab === 'history' }" @click="myTab = 'history'">审批历史</button>
+      <button v-if="canSeeTodo" :class="{ on: myTab === 'todo' }" @click="myTab = 'todo'">待审批</button>
+      <button :class="{ on: myTab === 'cc' }" @click="myTab = 'cc'; loadCc()">抄送</button>
     </div>
 
     <!-- 申请表单（员工） -->
@@ -272,6 +336,9 @@ onUnmounted(() => {
       <div class="pv-row"><label>时长（天）</label><input type="number" v-model.number="durationDays" min="1" /></div>
       <div class="pv-row"><label>审批人</label>
         <button class="pv-pick" @click="approverOpen = true">{{ approverIds.length ? `已选 ${approverIds.length} 人` : '选择审批人' }}</button>
+      </div>
+      <div class="pv-row"><label>抄送人</label>
+        <button class="pv-pick" @click="ccOpen = true">{{ ccIds.length ? `已选 ${ccIds.length} 人` : '选择抄送人' }}</button>
       </div>
       <div class="pv-row"><label><input type="checkbox" v-model="card" /> 以消息卡片发送给审批人</label></div>
       <div v-if="err" class="pv-err">{{ err }}</div>
@@ -285,11 +352,12 @@ onUnmounted(() => {
     </div>
 
     <CompanyContactPicker v-model="approverIds" :allowed-user-ids="approverList" :open="approverOpen" @update:open="approverOpen = $event" controlled title="选择审批人" />
+    <CompanyContactPicker v-model="ccIds" :open="ccOpen" @update:open="ccOpen = $event" controlled title="选择抄送人" />
 
     <!-- 列表 -->
     <div class="pv-list">
       <!-- 需求 7.2：待审批(todo)项不再在行内直接渲染通过/拒绝；点卡片打开详情弹窗，弹窗内显示审批信息与按钮 -->
-      <div v-for="r in list" :key="r.id" class="pv-item" :class="[r.status, { 'pv-clickable': myTab === 'todo' }]" :data-req-id="r.id" @click="myTab === 'todo' && openDetail(r)">
+      <div v-for="r in shownList" :key="r.id" class="pv-item" :class="[r.status, { 'pv-clickable': myTab === 'todo' || myTab === 'cc' }]" :data-req-id="r.id" @click="myTab === 'todo' ? openDetail(r) : myTab === 'cc' && openCc(r)">
         <div class="pv-item-head">
           <span>#{{ r.id }} {{ r.nick || r.username }}</span>
           <span>
@@ -299,7 +367,7 @@ onUnmounted(() => {
         </div>
         <div class="pv-reason">{{ r.reason }}</div>
         <div class="pv-meta">{{ fmtHuman(r.createdAt) }}　时长 {{ r.durationDays }} 天</div>
-        <div v-if="r.account" class="pv-acc">
+        <div v-if="r.account && myTab !== 'cc'" class="pv-acc">
           <div class="pv-row">
             <span :class="['pv-state', proxyOn ? 'on' : 'off']">{{ proxyOn ? (needsRelay ? '中间代理已连接' : '代理已连接') : (needsRelay ? '中间代理未连接' : '代理未连接') }}</span>
             <span v-if="fmtCountdown(r.expiresAt, nowTick)" class="pv-cd">剩余 {{ fmtCountdown(r.expiresAt, nowTick) }}</span>
@@ -316,7 +384,7 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-      <div v-if="!list.length" class="pv-empty">暂无申请</div>
+      <div v-if="!shownList.length" class="pv-empty">{{ myTab === 'todo' ? '无待审批' : myTab === 'history' ? '暂无审批历史' : myTab === 'cc' ? '暂无抄送' : '暂无申请' }}</div>
     </div>
 
     <!-- 需求 7.2：审批详情弹窗（点击待审批卡片后打开；内含审批信息 + 通过/拒绝按钮） -->

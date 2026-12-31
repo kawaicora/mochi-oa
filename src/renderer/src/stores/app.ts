@@ -556,13 +556,16 @@ export const useAppStore = defineStore('app', () => {
       // 上网申请审批通过：自动创建中间商并接入新账号（凭据不展示到界面）
       if (p.type === 'proxy_request_approved') void ensureAutoProxy(p.account ?? undefined)
       const cid = p.companyId ?? activeCompanyId.value
+      // 审批类通知：携带审批卡片深链，点击通知直接跳到对应审批 View 并定位申请单
+      const approvalCard = approvalCardOfType(p.type, p.requestId)
       void notifyEvent({
         kind: 'company',
         title: p.title || '业务通知',
         body: p.body || '您有新的审批待处理',
         force: true,
         fromId: cid,
-        scope: cid != null ? { kind: 'company', id: cid } : undefined
+        scope: cid != null ? { kind: 'company', id: cid } : undefined,
+        target: approvalCard ? { kind: 'main', approvalCard } : undefined
       })
     } catch (e) { console.error('[app] 业务通知处理失败', e) }
   })
@@ -1399,6 +1402,17 @@ export const useAppStore = defineStore('app', () => {
     else if (cardKind === 'expense_card') setExpenseDeepLink(requestId)
     else if (cardKind === 'advance_card') setAdvanceDeepLink(requestId)
     else if (cardKind === 'proxy_card') setProxyDeepLink(requestId)
+  }
+
+  /** 服务端公司审批通知 type（如 proxy_request_created）→ 审批卡片深链载荷；无法识别返回 null */
+  function approvalCardOfType(type: string | undefined, requestId: number | undefined): { cardKind: ApprovalCardKind; requestId: number } | null {
+    if (!type || requestId == null || !Number.isFinite(Number(requestId))) return null
+    const rid = Number(requestId)
+    if (/^proxy_request/.test(type)) return { cardKind: 'proxy_card', requestId: rid }
+    if (/^attendance_request/.test(type)) return { cardKind: 'attendance_card', requestId: rid }
+    if (/^expense_request/.test(type)) return { cardKind: 'expense_card', requestId: rid }
+    if (/^advance_request/.test(type)) return { cardKind: 'advance_card', requestId: rid }
+    return null
   }
 
   /** 通知/面板目标跳转：会话消息 → 定位会话并加载历史；审批卡片 → 深链到申请单 */
