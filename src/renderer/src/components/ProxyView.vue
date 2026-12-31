@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useAppStore } from '../stores/app'
 import { useServerStore } from '../stores/server'
 import CompanyContactPicker from './CompanyContactPicker.vue'
@@ -68,9 +68,21 @@ const card = ref(false) // 以消息发送
 const err = ref('')
 const okMsg = ref('')
 
-// 列表
+// 列表：三标签口径——我的审批（自己发起·进行中）/ 审批历史（自己·已终态）/ 待审批（别人提交·待处理）
 const list = ref<ProxyReq[]>([])
-const myTab = ref<'mine' | 'todo'>('mine')
+const myTab = ref<'mine' | 'history' | 'todo'>('mine')
+// 待审批（别人的）可见性：公司管理员 / 服务器管理员 / 公司审批人名单成员
+const canSeeTodo = computed(() => app.isAdmin || meIsServerAdmin.value || approverList.value.includes(meId.value))
+const PENDING_STATUS = ['pending', 'renew_pending']
+const TERMINAL_STATUS = ['approved', 'rejected']
+const mineList = computed(() => list.value.filter((r) => r.userId === meId.value && PENDING_STATUS.includes(r.status)))
+const historyList = computed(() => list.value.filter((r) => r.userId === meId.value && TERMINAL_STATUS.includes(r.status)))
+const todoList = computed(() => list.value.filter((r) => r.userId !== meId.value && r.status === 'pending'))
+const shownList = computed(() => {
+  if (myTab.value === 'todo') return todoList.value
+  if (myTab.value === 'history') return historyList.value
+  return mineList.value
+})
 // 需求 7.2：待审批项不再在行内直接渲染通过/拒绝；点卡片打开详情弹窗，弹窗内按 canAct 显示审批信息与按钮。
 const selected = ref<ProxyReq | null>(null)
 // 审批操作可见性（纯逻辑见 utils/approval）：pending 且（管理员 或 我是单人审批人 approverId）
@@ -242,12 +254,18 @@ onMounted(async () => {
     const saved = localStorage.getItem('mochi:proxyActive')
     if (saved && (JSON.parse(saved) as { mode?: string }).mode === 'tun') proxyMode.value = 'tun'
   } catch { /* ignore */ }
-  // 深链：若来自消息卡片，切到对应 tab 并高亮
+  // 深链：若来自消息卡片，按条目归属切到对应标签并高亮
   if (proxyDeepLinkId.value) {
     const id = proxyDeepLinkId.value
     clearProxyDeepLink()
-    myTab.value = 'mine'
     await load()
+    const hit = list.value.find((r) => r.id === id)
+    if (hit) {
+      if (hit.userId !== meId.value) myTab.value = 'todo'
+      else if (TERMINAL_STATUS.includes(hit.status)) myTab.value = 'history'
+      else myTab.value = 'mine'
+    }
+    await nextTick()
     const el = document.querySelector(`[data-req-id="${id}"]`)
     el?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
@@ -261,8 +279,9 @@ onUnmounted(() => {
 <template>
   <div class="pv">
     <div class="pv-tabs">
-      <button :class="{ on: myTab === 'mine' }" @click="myTab = 'mine'; load()">我的申请</button>
-      <button v-if="app.isAdmin" :class="{ on: myTab === 'todo' }" @click="myTab = 'todo'; load()">待审批</button>
+      <button :class="{ on: myTab === 'mine' }" @click="myTab = 'mine'">我的审批</button>
+      <button :class="{ on: myTab === 'history' }" @click="myTab = 'history'">审批历史</button>
+      <button v-if="canSeeTodo" :class="{ on: myTab === 'todo' }" @click="myTab = 'todo'">待审批</button>
     </div>
 
     <!-- 申请表单（员工） -->
@@ -289,7 +308,7 @@ onUnmounted(() => {
     <!-- 列表 -->
     <div class="pv-list">
       <!-- 需求 7.2：待审批(todo)项不再在行内直接渲染通过/拒绝；点卡片打开详情弹窗，弹窗内显示审批信息与按钮 -->
-      <div v-for="r in list" :key="r.id" class="pv-item" :class="[r.status, { 'pv-clickable': myTab === 'todo' }]" :data-req-id="r.id" @click="myTab === 'todo' && openDetail(r)">
+      <div v-for="r in shownList" :key="r.id" class="pv-item" :class="[r.status, { 'pv-clickable': myTab === 'todo' }]" :data-req-id="r.id" @click="myTab === 'todo' && openDetail(r)">
         <div class="pv-item-head">
           <span>#{{ r.id }} {{ r.nick || r.username }}</span>
           <span>
@@ -316,7 +335,7 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-      <div v-if="!list.length" class="pv-empty">暂无申请</div>
+      <div v-if="!shownList.length" class="pv-empty">{{ myTab === 'todo' ? '无待审批' : myTab === 'history' ? '暂无审批历史' : '暂无申请' }}</div>
     </div>
 
     <!-- 需求 7.2：审批详情弹窗（点击待审批卡片后打开；内含审批信息 + 通过/拒绝按钮） -->
